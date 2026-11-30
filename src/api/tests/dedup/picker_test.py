@@ -250,3 +250,31 @@ def test_undo_restores_an_earlier_verdict(client, token, existing_user, existing
     _undo(client, token, undo)
 
     assert label_count(existing_user.name_hash) == (0, 1)
+
+
+def test_any_time_reaches_past_the_window(client, token, existing_feed):
+    """The picker looks a month either way by default; the toggle lifts that
+    for a copy seen longer ago."""
+    from datetime import datetime, timedelta, timezone
+
+    from config import config
+
+    now = datetime.now(timezone.utc)
+    a = _add_item(existing_feed, "https://a.example.com/1", title="Volcano erupts in Iceland overnight", published=now)
+    old = _add_item(
+        existing_feed,
+        "https://b.example.com/2",
+        title="Volcano erupts in Iceland overnight",
+        published=now - timedelta(days=config.get_int("DUPLICATE_PICKER_DAYS") + 10),
+    )
+
+    assert _candidates(client, token, a) == []
+
+    args = build_api_request_args(
+        path="/item/duplicate_candidates",
+        params={"item_url_hash": a.url_hash, "any_time": True},
+        token=token,
+    )
+    body = client.get(**args).json()
+    assert body["window_days"] is None
+    assert [c["item_hash"] for c in body["candidates"]] == [old.url_hash]

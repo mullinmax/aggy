@@ -226,8 +226,8 @@ class AggySDK {
   }
 
   /** The articles most likely to be another copy of this one */
-  async itemDuplicateCandidates({ item_url_hash, limit }) {
-    return this._request("GET", "/item/duplicate_candidates", { query: { item_url_hash, limit } });
+  async itemDuplicateCandidates({ item_url_hash, limit, any_time }) {
+    return this._request("GET", "/item/duplicate_candidates", { query: { item_url_hash, limit, any_time } });
   }
 
   /** Get State */

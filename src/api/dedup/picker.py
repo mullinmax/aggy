@@ -74,7 +74,8 @@ _POOL_SQL = """
 SELECT i.url_hash, i.title, i.image_hash, i.image_width, i.image_height
 FROM items i
 WHERE i.url_hash <> %(url_hash)s
-  AND COALESCE(i.date_published, i.created_at) BETWEEN %(start)s AND %(end)s
+  AND (%(start)s::timestamptz IS NULL
+       OR COALESCE(i.date_published, i.created_at) BETWEEN %(start)s AND %(end)s)
   AND EXISTS (SELECT 1 FROM feed_items f
               WHERE f.user_hash = %(user_hash)s AND f.item_url_hash = i.url_hash)
 """
@@ -140,7 +141,9 @@ def _thumbnail(row: dict) -> Optional[str]:
     return None
 
 
-def duplicate_candidates(user_hash: str, url_hash: str, limit: int = 8) -> List[dict]:
+def duplicate_candidates(
+    user_hash: str, url_hash: str, limit: int = 8, any_time: bool = False
+) -> List[dict]:
     """The articles most likely to be another copy of this one, best first.
 
     Each entry is the article's description (see ``_describe``) plus
@@ -148,6 +151,11 @@ def duplicate_candidates(user_hash: str, url_hash: str, limit: int = 8) -> List[
     ``{"kind": ..., "value": ...}`` naming every measurement that put it on the
     list, so the page can say why. Articles already in this one's duplicate
     group are left out, since they are merged already.
+
+    ``any_time`` drops the ``DUPLICATE_PICKER_DAYS`` window, for the copy you
+    saw longer ago than that. Pictures are only fingerprinted for the last
+    ``IMAGE_FINGERPRINT_DAYS``, so further back the list rests on text and
+    titles.
 
     An empty list is a normal answer: the article may simply be unique.
     Returns None when the account does not hold the article at all.
@@ -163,8 +171,8 @@ def duplicate_candidates(user_hash: str, url_hash: str, limit: int = 8) -> List[
             {
                 "url_hash": url_hash,
                 "user_hash": user_hash,
-                "start": published - timedelta(days=days),
-                "end": published + timedelta(days=days),
+                "start": None if any_time else published - timedelta(days=days),
+                "end": None if any_time else published + timedelta(days=days),
             },
         )
         pool = {row["url_hash"]: row for row in cur.fetchall()}
@@ -200,7 +208,7 @@ def duplicate_candidates(user_hash: str, url_hash: str, limit: int = 8) -> List[
             for other, row in pool.items():
                 if not row["title"]:
                     continue
-                ratio = fuzz.token_set_ratio(title, row["title"])
+                ratio = fuzz.token_sort_ratio(title, row["title"])
                 if ratio >= _MIN_TITLE_SCORE:
                     # Weighted under the other two: a shared headline is good
                     # evidence, but two posts can share a stock title like

@@ -16,6 +16,7 @@ from pydantic import confloat
 from typing import Optional
 
 from routers.auth import authenticate
+from config import config
 from dedup.picker import duplicate_candidates, holds_items
 from dedup.verdict import merge_duplicates, undo_merge
 from route_models.duplicate_picker import (
@@ -559,17 +560,25 @@ def _proxied_manifest(upstream, claims: dict, passthrough: dict) -> Response:
 def get_duplicate_candidates(
     item_url_hash: str,
     limit: int = Query(8, ge=1, le=25),
+    any_time: bool = Query(
+        False,
+        description="Search every article you hold, not only those within "
+        "DUPLICATE_PICKER_DAYS of this one.",
+    ),
     user: User = Depends(authenticate),
 ) -> DuplicateCandidatesResponse:
     """What "Mark as duplicate" offers: up to ``limit`` articles, best first,
     each with the measurements that put it on the list (same picture, similar
     text, similar title). Articles already merged with this one are left out.
     """
-    candidates = duplicate_candidates(user.name_hash, item_url_hash, limit=limit)
+    candidates = duplicate_candidates(
+        user.name_hash, item_url_hash, limit=limit, any_time=any_time
+    )
     if candidates is None:
         raise HTTPException(status_code=404, detail="Article not found")
     return DuplicateCandidatesResponse(
         item_hash=item_url_hash,
+        window_days=None if any_time else config.get_int("DUPLICATE_PICKER_DAYS"),
         candidates=[
             DuplicateCandidateResponse(
                 item_hash=row["url_hash"],

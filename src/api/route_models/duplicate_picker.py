@@ -33,6 +33,8 @@ class DuplicateCandidateResponse(BaseRouteModel):
 
 class DuplicateCandidatesResponse(BaseRouteModel):
     item_hash: str
+    # How many days either side were searched; None when it was every article.
+    window_days: Optional[int] = None
     candidates: List[DuplicateCandidateResponse]
 
 

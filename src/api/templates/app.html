@@ -435,6 +435,8 @@
     <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-4 top-4">✕</button></form>
     <div class="flex items-start gap-2 pr-8 mb-4">
       <h2 class="text-xl font-bold flex-1 min-w-0 line-clamp-2" id="readerTitle"></h2>
+      <!-- the article's "⋯" menu: mark as duplicate, why this article -->
+      <span id="readerMenu" class="contents"></span>
       <a class="btn btn-ghost btn-sm btn-circle text-base-content/60" id="readerOpenLink" target="_blank" rel="noopener" title="Open original">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="w-4 h-4">
           <path stroke-linecap="round" stroke-linejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"/>
@@ -452,6 +454,28 @@
         <div class="flex items-center justify-between gap-2 mt-3 pt-3 border-t border-base-300" id="readerVotes"></div>
       </div>
       <aside class="lg:w-64 lg:shrink-0 empty:hidden" id="readerRelated"></aside>
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<!-- Mark as Duplicate Modal: "which one is this a copy of?" -->
+<dialog class="modal" id="duplicatePickerModal">
+  <div class="modal-box max-w-lg">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-4 top-4">✕</button></form>
+    <h3 class="text-lg font-bold mb-1">Which one is this a copy of?</h3>
+    <p class="text-xs text-base-content/60 mb-3">
+      Pick the article you saw before and the two become one in your feed.
+      Your pick also teaches Aggy to catch copies like this on its own.
+    </p>
+    <div id="duplicatePickerSubject" class="mb-3"></div>
+    <label class="label cursor-pointer justify-start gap-2 py-1 mb-1" title="Off: only articles from about a month either side of this one. On: every article you have, however old. Pictures older than a month are not compared, only text and titles.">
+      <input type="checkbox" class="toggle toggle-sm toggle-primary" id="duplicatePickerAnyTime">
+      <span class="label-text text-xs" id="duplicatePickerAnyTimeLabel">Search further back</span>
+    </label>
+    <div id="duplicatePickerList" class="flex flex-col gap-1 max-h-[55vh] overflow-y-auto"></div>
+    <div class="modal-action">
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal id="duplicatePickerNone">None of these</button>
     </div>
   </div>
   <form method="dialog" class="modal-backdrop"><button>close</button></form>
