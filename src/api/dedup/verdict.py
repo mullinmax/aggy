@@ -306,6 +306,31 @@ def merge_duplicates(user_hash: str, url_hash: str, other_hash: str) -> dict:
     return {"outcome": "merged", "group_hash": group, "undo": undo}
 
 
+def merge_many(user_hash: str, url_hash: str, others) -> dict:
+    """``merge_duplicates`` for several picks at once.
+
+    Each pick is merged in turn, so the second joins whatever group the first
+    left behind, and every pick ends up in one group with this article.
+    Returns ``{"outcome", "group_hash", "merged", "undo"}``, where ``undo``
+    holds every step's undo in the order the merges happened; reversing them
+    in the opposite order puts everything back.
+    """
+    steps = []
+    merged = 0
+    group_hash = None
+    for other in others:
+        result = merge_duplicates(user_hash, url_hash, other)
+        steps.append(result["undo"])
+        group_hash = result["group_hash"]
+        merged += result["outcome"] == "merged"
+    return {
+        "outcome": "merged" if merged else "unchanged",
+        "group_hash": group_hash,
+        "merged": merged,
+        "undo": {"steps": steps},
+    }
+
+
 def undo_merge(user_hash: str, undo: dict) -> int:
     """Put back what ``merge_duplicates`` changed. Returns how many rows.
 

@@ -235,9 +235,9 @@ class AggySDK {
     return this._request("GET", "/item/get_state", { query: { feed_hash, item_url_hash } });
   }
 
-  /** Merge two articles you say are the same */
-  async itemMarkDuplicate({ item_url_hash, other_hash }) {
-    return this._request("POST", "/item/mark_duplicate", { query: { item_url_hash, other_hash } });
+  /** Merge articles you say are copies of this one */
+  async itemMarkDuplicate({ body }) {
+    return this._request("POST", "/item/mark_duplicate", { body });
   }
 
   /** Report how long an opened article has been on screen */
