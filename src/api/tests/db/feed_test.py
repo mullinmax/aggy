@@ -340,6 +340,62 @@ def test_query_items_post_type_text_needs_a_body(unique_feed, unique_item_strict
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
+def test_query_items_post_type_follows_item_updates(unique_feed, unique_item_strict):
+    """The post type flags are stored on the item, so they have to follow it
+    when it is re-scraped: a bare link that gains a picture becomes an image
+    post, and stops being a link post."""
+    unique_feed.create()
+
+    item = _add_item(
+        unique_feed,
+        None,
+        unique_item_strict,
+        "http://example.com/grows-a-picture",
+        1,
+        image_url=None,
+        media=None,
+        content="<p>A headline</p>",
+        excerpt="",
+    )
+    links = unique_feed.query_items_with_sources(post_types=["link"])
+    assert [i.url_hash for i, _ in links] == [item.url_hash]
+    assert unique_feed.query_items_with_sources(post_types=["image"]) == []
+
+    item.update(image_url="http://example.com/pic.jpg")
+
+    imaged = unique_feed.query_items_with_sources(post_types=["image"])
+    assert [i.url_hash for i, _ in imaged] == [item.url_hash]
+    assert unique_feed.query_items_with_sources(post_types=["link"]) == []
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_query_items_pages_do_not_overlap_on_tied_scores(
+    unique_feed, unique_item_strict
+):
+    """Articles with identical scores still come back in one fixed order, so
+    paging through them neither repeats nor skips one."""
+    unique_feed.create()
+
+    added = {
+        _add_item(
+            unique_feed,
+            None,
+            unique_item_strict,
+            f"http://example.com/tied-{n}",
+            1,
+        ).url_hash
+        for n in range(7)
+    }
+
+    seen = []
+    for skip in range(0, 7, 3):
+        page = unique_feed.query_items_with_sources(sort="best", skip=skip, limit=3)
+        seen.extend(i.url_hash for i, _ in page)
+
+    assert sorted(seen) == sorted(added)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_query_items_max_age_windows(unique_feed, unique_item_strict):
     """max_age keeps only items published inside the window."""
     from datetime import datetime, timedelta, timezone

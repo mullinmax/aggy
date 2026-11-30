@@ -68,49 +68,33 @@ ITEM_AGE_WINDOWS = {
     "year": "365 days",
 }
 
-# The `media` entry types the ingest backends produce, grouped by the kind of
-# post they make. A single item can land in more than one group on purpose —
-# a clip carries a poster image, a link post carries a preview — so the post
-# type filter is a set of overlapping tags rather than one label per item.
-MEDIA_TYPES_VIDEO = ("video", "gif", "stream", "embed")
-MEDIA_TYPES_IMAGE = ("image", "gif")
+# How each post type is recognised lives in the items table itself, as
+# generated columns that Postgres fills in whenever an item is written
+# (migration V28 holds the definitions):
+#
+#   * has_image: a card image, an "image" or "gif" media entry, or an <img>
+#     inside the (sanitized) content. Many feeds only put pictures in the body,
+#     and the <img> half is the card's own fallback (parseItemContent in
+#     app.js).
+#   * has_video: a "video", "gif", "stream" or "embed" media entry, or a URL the
+#     UI plays inline on its own (YouTube, .mp4, .webm; kept in step with
+#     utils.is_playable_media_url and the frontend's youtubeId/isVideoFile).
+#   * has_link_media: a "link" media entry (a link card).
+#   * body_chars: the length of the content (or excerpt) with tags stripped.
+#
+# A single item can carry several on purpose: a clip has a poster image, a link
+# post has a preview, so the filter is a set of overlapping tags rather than
+# one label per item. Change a definition with a new migration, not here.
 
-# Hosts and file extensions the UI plays inline from the item URL alone, with
-# no stored media entry (kept in step with utils.is_playable_media_url and the
-# frontend's youtubeId/isVideoFile).
-_PLAYABLE_URL_SQL = (
-    "i.url ~* '^https?://(www\\.|m\\.)?"
-    "(youtube\\.com|youtu\\.be|youtube-nocookie\\.com)/'"
-    " OR i.url ~* '\\.(mp4|webm)(\\?|$)'"
-)
-
-# An item has a picture if it carries a card image, an image media entry, or
-# an <img> inside its (sanitized) content — many feeds only put pictures in
-# the content body. The <img> half is the card's own fallback (parseItemContent
-# in app.js), so the ranker reads it too: see ranking.engine.
+# The same picture test, for the ranker's has_preview_image feature (see
+# ranking.engine), which reads items that need not be in any feed list.
 HAS_IMAGE_SQL = "i.image_url IS NOT NULL OR i.content ~* '<img\\s'"
 
 # Enough body text to be worth reading, rather than a bare pointer at another
 # page. Reddit link posts and video listings sit well under this; even a
-# one-paragraph article clears it.
+# one-paragraph article clears it. Compared against the stored body_chars, so
+# it can change without a migration.
 TEXT_BODY_MIN_CHARS = 120
-_BODY_TEXT_SQL = (
-    "length(btrim(regexp_replace(COALESCE(i.content, i.excerpt, ''),"
-    " '<[^>]*>', ' ', 'g')))"
-)
-
-
-def _media_has_type_sql(types) -> str:
-    """SQL testing whether the item's JSONB media array holds any of `types`.
-
-    Containment (`@>`) rather than `jsonb_array_elements`, because `media` is
-    NULL on most items and holds a bare JSON `null` on some, and unnesting
-    either one raises.
-    """
-    tests = " OR ".join(
-        f"""i.media @> '[{{"type": "{media_type}"}}]'::jsonb""" for media_type in types
-    )
-    return f"COALESCE({tests}, FALSE)"
 
 
 def post_type_sql(post_type: str) -> Optional[str]:
@@ -119,21 +103,24 @@ def post_type_sql(post_type: str) -> Optional[str]:
     The types overlap by design: an article with a photo is both `image` and
     `text`, and a video keeps its `image` tag when it has a thumbnail, so
     ticking a box adds posts to the view instead of carving them up.
+
+    Reads the flags the database stores on each item (migration V28), which
+    are the predicates above evaluated once when the item is written rather
+    than over every article's body on every request.
     """
     if post_type == "video":
-        return f"({_media_has_type_sql(MEDIA_TYPES_VIDEO)} OR {_PLAYABLE_URL_SQL})"
+        return "i.has_video"
     if post_type == "image":
-        return f"({_media_has_type_sql(MEDIA_TYPES_IMAGE)} OR {HAS_IMAGE_SQL})"
+        return "i.has_image"
     if post_type == "link":
         # a link card, or a post that is nothing but a pointer: no picture, no
         # video, and no body of its own
         return (
-            f"({_media_has_type_sql(('link',))}"
-            f" OR (NOT ({post_type_sql('image')}) AND NOT ({post_type_sql('video')})"
-            f" AND {_BODY_TEXT_SQL} < {TEXT_BODY_MIN_CHARS}))"
+            "(i.has_link_media OR (NOT i.has_image AND NOT i.has_video"
+            f" AND i.body_chars < {TEXT_BODY_MIN_CHARS}))"
         )
     if post_type == "text":
-        return f"({_BODY_TEXT_SQL} >= {TEXT_BODY_MIN_CHARS})"
+        return f"(i.body_chars >= {TEXT_BODY_MIN_CHARS})"
     return None
 
 
@@ -256,8 +243,18 @@ class Feed(ItemCollection):
         params: tuple = ()
 
         if not include_read:
-            # "hide read" hides items voted on in any feed (shared votes)
-            sql += " AND uv.score IS NULL"
+            # "hide read" hides items voted on in any feed (shared votes).
+            # Asked of item_states directly rather than of user_item_votes: the
+            # same answer (the view keeps only rows with a score), but the
+            # planner can estimate an anti-join, and through the view it
+            # guessed one row in two hundred survived and picked per-row
+            # lookups for the whole feed. item_states_votes_idx serves it.
+            sql += (
+                " AND NOT EXISTS (SELECT 1 FROM item_states hv"
+                " WHERE hv.user_hash = c.user_hash"
+                " AND hv.item_url_hash = c.item_url_hash"
+                " AND hv.score IS NOT NULL)"
+            )
         if source_hashes is not None:
             sql += (
                 " AND EXISTS (SELECT 1 FROM source_items sf"
@@ -356,43 +353,58 @@ class Feed(ItemCollection):
         # promotes the next one rather than leaving the group unrepresented.
         dup_partition = DUP_PARTITION
         dup_order = DUP_ORDER
-        dup_group_size = DUP_GROUP_SIZE
 
+        # The list is built in two halves, because the expensive part of a
+        # feed is its width, not its length.
+        #
+        # Ranking -- the duplicate collapse, the per-source interleave, the
+        # sort and the page cut -- has to look at every article in the feed,
+        # but only needs a handful of small columns from each. Carrying whole
+        # articles through it (bodies, embedding vectors) made every sort spill
+        # to disk to keep 20 rows. So the ranking half carries only keys and
+        # scores, and the second half fetches the full article, its read state,
+        # list membership and source label for just the page being returned.
+        #
         # Votes are shared across feeds: user_score comes from the user's latest
         # vote on the item in any feed (user_item_votes), so a vote cast in one
         # feed shows here too. is_read stays per-feed (from item_states).
+        #
+        # The source shown on a card is the first of the item's sources by
+        # hash, worked out for the whole feed in one pass; an item that arrived
+        # through several sources still appears once.
         sql = (
-            "SELECT i.*, c.score, c.added_at, "
-            "c.predicted_score, c.predicted_confidence, "
-            "uv.score AS user_score, st.is_read AS is_read, "
-            "EXISTS (SELECT 1 FROM list_items li"
-            " WHERE li.user_hash = c.user_hash"
-            "  AND li.item_url_hash = c.item_url_hash) AS in_list, "
-            "src.name AS source_name, src.color AS source_color, "
-            "src.name_hash AS source_name_hash, "
+            "SELECT c.user_hash, c.feed_hash, c.item_url_hash, "
+            "c.score, c.added_at, c.predicted_score, c.predicted_confidence, "
+            "i.date_published, "
+            "src.source_hash AS source_name_hash, "
             "d.group_hash AS duplicate_group, "
             f"ROW_NUMBER() OVER (PARTITION BY {dup_partition} "
             f"ORDER BY {dup_order}) AS dup_rank, "
-            f"{dup_group_size} AS dup_group_size "
-            "FROM items i "
-            "JOIN feed_items c ON c.item_url_hash = i.url_hash "
+            "COALESCE(gs.size, 1) AS dup_group_size "
+            "FROM feed_items c "
+            "JOIN items i ON i.url_hash = c.item_url_hash "
             "LEFT JOIN item_duplicates d ON d.user_hash = c.user_hash"
             " AND d.item_url_hash = c.item_url_hash"
             " AND d.group_hash IS NOT NULL "
-            "LEFT JOIN item_states st ON st.user_hash = c.user_hash"
-            " AND st.feed_hash = c.feed_hash"
-            " AND st.item_url_hash = c.item_url_hash "
-            "LEFT JOIN user_item_votes uv ON uv.user_hash = c.user_hash"
-            " AND uv.item_url_hash = c.item_url_hash "
-            "LEFT JOIN LATERAL ("
-            " SELECT s.name, s.name_hash, s.color FROM source_items si"
-            " JOIN sources s ON s.user_hash = si.user_hash"
-            "  AND s.feed_hash = si.feed_hash AND s.name_hash = si.source_hash"
-            " WHERE si.user_hash = c.user_hash AND si.feed_hash = c.feed_hash"
-            "  AND si.item_url_hash = c.item_url_hash LIMIT 1) src ON TRUE "
+            # DUP_GROUP_SIZE, counted once per group for the whole feed rather
+            # than once per row. Same count; but the per-row subquery made the
+            # planner expect a costly query and spend longer JIT-compiling it
+            # than running it.
+            "LEFT JOIN ("
+            " SELECT fd.group_hash, COUNT(*) AS size FROM item_duplicates fd"
+            " JOIN feed_items fc ON fc.user_hash = fd.user_hash"
+            "  AND fc.item_url_hash = fd.item_url_hash"
+            " WHERE fd.user_hash = %s AND fc.feed_hash = %s"
+            "  AND fd.group_hash IS NOT NULL"
+            " GROUP BY fd.group_hash) gs ON gs.group_hash = d.group_hash "
+            "LEFT JOIN ("
+            " SELECT si.item_url_hash, MIN(si.source_hash) AS source_hash"
+            " FROM source_items si WHERE si.user_hash = %s AND si.feed_hash = %s"
+            " GROUP BY si.item_url_hash) src"
+            " ON src.item_url_hash = c.item_url_hash "
             "WHERE c.user_hash = %s AND c.feed_hash = %s"
         )
-        params: tuple = (self.user_hash, self.name_hash)
+        params: tuple = (self.user_hash, self.name_hash) * 3
 
         filter_sql, filter_params = self._item_filters(
             include_read=include_read,
@@ -420,11 +432,17 @@ class Feed(ItemCollection):
         )
 
         # Prediction-ranked sorts stay strictly monotonic (see MONOTONIC_SORTS);
-        # the browse sorts interleave sources by round-robin rank first.
+        # the browse sorts interleave sources by round-robin rank first. The
+        # item hash breaks the remaining ties, so paging through equal scores
+        # neither repeats nor skips an article.
         outer_sort = (
             outer_order if sort in MONOTONIC_SORTS else f"q.source_rank, {outer_order}"
         )
-        sql = f"SELECT * FROM ({sql}) q ORDER BY {outer_sort}"
+        sql = (
+            "SELECT q.*, ROW_NUMBER() OVER "
+            f"(ORDER BY {outer_sort}, q.item_url_hash) AS page_pos "
+            f"FROM ({sql}) q ORDER BY page_pos"
+        )
         if limit is not None and limit >= 0:
             sql += " LIMIT %s"
             params = params + (limit,)
@@ -432,7 +450,37 @@ class Feed(ItemCollection):
             sql += " OFFSET %s"
             params = params + (skip,)
 
+        # Only now, for the page alone, the article itself and what the card
+        # shows around it. Embedding vectors are left behind: the list never
+        # shows them, and they are the widest thing an item holds.
+        sql = (
+            "SELECT i.url_hash, i.url, i.title, i.author, i.domain, i.excerpt, "
+            "i.content, i.image_url, i.media, i.date_published, "
+            "p.predicted_score, p.predicted_confidence, uv.score AS user_score, "
+            "p.duplicate_group, p.dup_group_size, "
+            "st.is_read AS is_read, "
+            "EXISTS (SELECT 1 FROM list_items li"
+            " WHERE li.user_hash = p.user_hash"
+            "  AND li.item_url_hash = p.item_url_hash) AS in_list, "
+            "s.name AS source_name, s.color AS source_color "
+            f"FROM ({sql}) p "
+            "JOIN items i ON i.url_hash = p.item_url_hash "
+            "LEFT JOIN item_states st ON st.user_hash = p.user_hash"
+            " AND st.feed_hash = p.feed_hash"
+            " AND st.item_url_hash = p.item_url_hash "
+            "LEFT JOIN user_item_votes uv ON uv.user_hash = p.user_hash"
+            " AND uv.item_url_hash = p.item_url_hash "
+            "LEFT JOIN sources s ON s.user_hash = p.user_hash"
+            " AND s.feed_hash = p.feed_hash AND s.name_hash = p.source_name_hash "
+            "ORDER BY p.page_pos"
+        )
+
         with self.db_con() as cur:
+            # JIT compiling pays off on long analytical queries, not on one
+            # that runs in a fraction of a second: on a 25,000 article feed it
+            # spent over a second compiling a query that then ran in 300 ms,
+            # and on slower hardware the compile is slower still.
+            cur.execute("SET LOCAL jit = off")
             cur.execute(sql, params)
             rows = cur.fetchall()
 
@@ -440,12 +488,6 @@ class Feed(ItemCollection):
         for row in rows:
             if not row:
                 continue
-            # interleave/sort bookkeeping columns aren't item fields
-            row.pop("score", None)
-            row.pop("added_at", None)
-            row.pop("source_rank", None)
-            row.pop("source_name_hash", None)
-            row.pop("dup_rank", None)
             # an ungrouped item is a group of one, so this is 0 for it
             group_size = row.pop("dup_group_size", 1) or 1
             meta = {
