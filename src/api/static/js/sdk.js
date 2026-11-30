@@ -405,6 +405,26 @@ class AggySDK {
     return this._request("GET", "/stats/sources", { query: { days } });
   }
 
+  /** Add a suggested source to its feed */
+  async suggestionAdd({ feed_name_hash, candidate_key, source_name }) {
+    return this._request("POST", "/suggestion/add", { query: { feed_name_hash, candidate_key, source_name } });
+  }
+
+  /** Not interested: hide a suggestion for good */
+  async suggestionDismiss({ feed_name_hash, candidate_key }) {
+    return this._request("POST", "/suggestion/dismiss", { query: { feed_name_hash, candidate_key } });
+  }
+
+  /** Sources suggested for a feed */
+  async suggestionList({ feed_name_hash }) {
+    return this._request("GET", "/suggestion/list", { query: { feed_name_hash } });
+  }
+
+  /** Look for new source suggestions for a feed now */
+  async suggestionRefresh({ feed_name_hash }) {
+    return this._request("POST", "/suggestion/refresh", { query: { feed_name_hash } });
+  }
+
   /** Run a background task now */
   async tasksRun({ task }) {
     return this._request("POST", `/tasks/run/${task}`);

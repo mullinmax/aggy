@@ -19,7 +19,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import logging
 from contextlib import asynccontextmanager
 import uvicorn
-from datetime import datetime
+from datetime import datetime, timedelta
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -38,6 +38,7 @@ from routers.stats import stats_router
 from routers.task import task_router
 from routers.experiment import experiment_router
 from routers.web import web_router
+from routers.suggestion import suggestion_router
 from bridge.jobs import rss_bridge_get_templates_job
 from bridge.rsshub import rsshub_get_templates_job
 from builtin_templates import create_builtin_source_templates
@@ -52,6 +53,8 @@ from ranking.engine import feed_ranking_job
 from ranking.experiments.runner import experiment_job, requeue_interrupted
 from neighbors.graph import neighbor_graph_job
 from dedup.fingerprint_job import fingerprint_images_job
+from discovery.mentions import extract_mentions_job
+from discovery.suggest import source_suggestions_job
 from db.task_run import abandon_running_runs
 
 # Scheduler instance
@@ -195,6 +198,33 @@ async def app_lifespan(app: FastAPI):
         coalesce=True,
     )
 
+    # Read new articles for what they link to (subreddits, channels, sites),
+    # the raw material for suggesting sources. Parsing only, no requests; on
+    # first start it works through the backlog a batch at a time.
+    scheduler.add_job(
+        func=extract_mentions_job,
+        trigger="interval",
+        seconds=120,
+        id="extract_mentions_job",
+        replace_existing=False,
+        next_run_time=datetime.now(),
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # Suggest new sources for each feed, once a day: each pass fetches a few
+    # candidate sites per feed, so it runs rarely and one account at a time.
+    scheduler.add_job(
+        func=source_suggestions_job,
+        trigger="interval",
+        hours=24,
+        id="source_suggestions_job",
+        replace_existing=False,
+        next_run_time=datetime.now() + timedelta(minutes=30),
+        max_instances=1,
+        coalesce=True,
+    )
+
     # Link each article to the ones most like it, then group the ones that
     # turn out to be the same story. One pass, because the duplicate check is a
     # reading of the graph the same pass just built -- and the links it leaves
@@ -285,6 +315,9 @@ app.include_router(
     source_template_router, prefix="/source_template", tags=["Source Templates"]
 )
 app.include_router(source_router, prefix="/source", tags=["Sources"])
+app.include_router(
+    suggestion_router, prefix="/suggestion", tags=["Source Suggestions"]
+)
 app.include_router(
     source_analyze_router, prefix="/source_analyze", tags=["Source Analysis"]
 )

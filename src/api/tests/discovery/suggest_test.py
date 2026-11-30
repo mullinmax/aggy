@@ -1,0 +1,221 @@
+"""Suggesting sources: per-feed judging, the cross-feed rule, and the routes."""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pytest
+
+from db.base import get_db_con
+from db.feed import Feed
+from db.item import ItemStrict
+from db.item_state import ItemState
+from db.source import Source
+from discovery import suggest
+from discovery.mentions import extract_mentions_job
+from ranking.models import ItemFeatures
+from route_models.extension import SourceOption
+from tests.testing_utils import build_api_request_args
+
+DIM = 8
+RNG = np.random.default_rng(7)
+
+
+def _vector(axis: int, sign: float = 1.0) -> list:
+    v = RNG.normal(0, 0.15, DIM)
+    v[axis] += sign
+    return v.tolist()
+
+
+def _feed(user, name) -> Feed:
+    feed = Feed(user_hash=user.name_hash, name=name)
+    feed.create()
+    return feed
+
+
+def _source(feed: Feed, name: str, url: str) -> Source:
+    source = Source(user_hash=feed.user_hash, feed_hash=feed.name_hash, name=name, url=url)
+    feed.add_source(source)
+    return source
+
+
+def _item(feed, source, vector, vote=None, content="") -> ItemStrict:
+    item = ItemStrict(
+        url=f"https://{source.name}.example.com/{uuid.uuid4()}",
+        title="An article",
+        domain="example.com",
+        excerpt="",
+        content=content,
+        date_published=datetime.now(timezone.utc) - timedelta(days=float(RNG.uniform(1, 30))),
+        embeddings={"test": vector},
+    )
+    item.create()
+    source.add_items(item)
+    feed.add_items(item)
+    if vote is not None:
+        ItemState(
+            item_url_hash=item.url_hash,
+            user_hash=feed.user_hash,
+            feed_hash=feed.name_hash,
+            score=vote,
+            score_date=datetime.now(timezone.utc),
+        ).create()
+    return item
+
+
+def _train(feed, source, axis, link=None, n=16):
+    """Upvotes along `axis`, downvotes against it; upvoted ones carry `link`."""
+    for i in range(n):
+        up = i % 2 == 0
+        content = f'<a href="{link}">x</a>' if (up and link) else ""
+        _item(feed, source, _vector(axis, 1 if up else -1), vote=1 if up else -1, content=content)
+
+
+def _sample(axis, sign=1.0, n=10, tilt=None):
+    def vector():
+        v = np.asarray(_vector(axis, sign))
+        if tilt is not None:
+            v[tilt[0]] += tilt[1]
+        return v
+
+    return [
+        ItemFeatures(
+            url_hash=str(i),
+            embedding=vector(),
+            date_published=datetime.now(timezone.utc) - timedelta(days=float(RNG.uniform(1, 30))),
+        )
+        for i in range(n)
+    ]
+
+
+@pytest.fixture
+def two_feeds(existing_user, monkeypatch):
+    tech = _feed(existing_user, "Tech")
+    cooking = _feed(existing_user, "Cooking")
+    tech_src = _source(tech, "techsite", "https://techsite.example.com/feed")
+    cook_src = _source(cooking, "cooksite", "https://cooksite.example.com/feed")
+    # tech upvotes axis 0 and links to three places; cooking upvotes axis 1
+    _train(tech, tech_src, 0, link="https://www.reddit.com/r/homelab/")
+    _train(tech, tech_src, 0, link="https://gadgets.example.org/a", n=6)
+    _train(tech, tech_src, 0, link="https://recipes.example.net/a", n=6)
+    _train(cooking, cook_src, 1)
+    extract_mentions_job()
+
+    samples = {
+        "subreddit:r/homelab": _sample(0),       # fits tech
+        "domain:gadgets.example.org": _sample(0, -1, tilt=(1, -1)),  # nobody likes it
+        # about cooking: fits cooking, not tech
+        "domain:recipes.example.net": _sample(1),
+    }
+
+    def resolve(kind, target, example_url):
+        return SourceOption(
+            strategy="rss", label="Subscribe", reason="test", confidence="high",
+            suggested_source_name=target, feed_url=f"https://{uuid.uuid4()}.example.com/rss",
+        )
+
+    current = {}
+    monkeypatch.setattr(suggest, "resolve", lambda k, t, u: (current.update(key=f"{k}:{t}"), resolve(k, t, u))[1])
+    monkeypatch.setattr(suggest, "fetch_sample", lambda source: samples[current["key"]])
+    monkeypatch.setattr(suggest, "MIN_VOTES", 6)
+    return tech, cooking
+
+
+def _statuses(feed) -> dict:
+    with get_db_con() as cur:
+        cur.execute(
+            "SELECT candidate_key, status, better_feed_hash FROM source_suggestions "
+            "WHERE feed_hash = %s",
+            (feed.name_hash,),
+        )
+        return {r["candidate_key"]: r["status"] for r in cur.fetchall()}
+
+
+def test_judged_by_the_feeds_own_model_and_sent_where_it_fits(two_feeds, existing_user):
+    tech, cooking = two_feeds
+    suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=tech.name_hash)
+
+    tech_status = _statuses(tech)
+    assert tech_status["subreddit:r/homelab"] == suggest.STATUS_SUGGESTED
+    assert tech_status["domain:gadgets.example.org"] in (
+        suggest.STATUS_NOT_A_FIT, suggest.STATUS_BETTER_ELSEWHERE
+    )
+    assert _statuses(cooking).get("domain:gadgets.example.org") != suggest.STATUS_SUGGESTED
+    assert tech_status["domain:recipes.example.net"] == suggest.STATUS_BETTER_ELSEWHERE
+    # found through tech's upvotes, but suggested where it fits
+    assert _statuses(cooking)["domain:recipes.example.net"] == suggest.STATUS_SUGGESTED
+    # a source followed in the other feed is judged on its stored articles:
+    # cooking's site does not fit tech
+    assert any(k.startswith("source:") for k in tech_status)
+    assert tech_status[next(k for k in tech_status if k.startswith("source:"))] == suggest.STATUS_NOT_A_FIT
+
+
+def test_a_feed_without_enough_votes_gets_nothing(existing_user):
+    feed = _feed(existing_user, "Quiet")
+    src = _source(feed, "quietsite", "https://quietsite.example.com/feed")
+    _train(feed, src, 0, link="https://www.reddit.com/r/homelab/", n=4)
+    extract_mentions_job()
+    report = suggest.suggest_for_user(existing_user.name_hash)
+    assert report.checked == 0
+
+
+def test_answers_are_final_and_dismissed_never_returns(two_feeds, existing_user, client, token, monkeypatch):
+    tech, _ = two_feeds
+    monkeypatch.setattr("routers.suggestion.ingest_source_now", lambda s: None)
+    suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=tech.name_hash)
+
+    params = {"feed_name_hash": tech.name_hash}
+    body = client.get(**build_api_request_args(path="/suggestion/list", token=token, params=params)).json()
+    keys = [s["candidate_key"] for s in body["suggestions"]]
+    assert keys == ["subreddit:r/homelab"]
+    shown = body["suggestions"][0]
+    assert shown["sample_size"] == 10 and shown["sample_hits"] >= 5
+    assert "upvoted" in shown["why"]
+    assert body["votes"] >= 6
+
+    response = client.post(**build_api_request_args(
+        path="/suggestion/add", token=token,
+        params={**params, "candidate_key": "subreddit:r/homelab"},
+    ))
+    assert response.status_code == 200
+    assert any(s.name == "r/homelab" for s in tech.sources)
+
+    # re-checking never overwrites an answer
+    with get_db_con() as cur:
+        cur.execute("UPDATE source_suggestions SET checked_at = NOW() - interval '60 days'")
+    suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=tech.name_hash)
+    assert _statuses(tech)["subreddit:r/homelab"] == suggest.STATUS_ADDED
+
+    # dismissing: hidden from the list for good
+    _, cooking = two_feeds
+    cparams = {"feed_name_hash": cooking.name_hash, "candidate_key": "domain:recipes.example.net"}
+    assert client.post(**build_api_request_args(path="/suggestion/dismiss", token=token, params=cparams)).status_code == 200
+    body = client.get(**build_api_request_args(path="/suggestion/list", token=token, params={"feed_name_hash": cooking.name_hash})).json()
+    assert body["suggestions"] == []
+    # and a second answer to the same suggestion is a 404
+    assert client.post(**build_api_request_args(path="/suggestion/dismiss", token=token, params=cparams)).status_code == 404
+
+
+def test_followed_source_is_suggested_with_its_feed(existing_user, client, token, monkeypatch):
+    monkeypatch.setattr(suggest, "MIN_VOTES", 6)
+    monkeypatch.setattr("routers.suggestion.ingest_source_now", lambda s: None)
+    a = _feed(existing_user, "Main")
+    b = _feed(existing_user, "Other")
+    a_src = _source(a, "mainsite", "https://mainsite.example.com/feed")
+    _train(a, a_src, 0)
+    b_src = _source(b, "othersite", "https://othersite.example.com/feed")
+    for _ in range(8):
+        _item(b, b_src, _vector(0))  # b's source posts what a likes
+    suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=a.name_hash)
+
+    body = client.get(**build_api_request_args(
+        path="/suggestion/list", token=token, params={"feed_name_hash": a.name_hash}
+    )).json()
+    assert [s["followed_in_feed_name"] for s in body["suggestions"]] == ["Other"]
+    key = body["suggestions"][0]["candidate_key"]
+    response = client.post(**build_api_request_args(
+        path="/suggestion/add", token=token,
+        params={"feed_name_hash": a.name_hash, "candidate_key": key},
+    ))
+    assert response.status_code == 200
+    assert response.json()["source_url"] == "https://othersite.example.com/feed"

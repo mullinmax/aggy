@@ -597,10 +597,23 @@
   <div class="modal-box max-w-2xl">
     <h3 class="text-lg font-bold mb-4" id="addSourceTitle">Add Source</h3>
 
-    <div role="tablist" class="tabs tabs-boxed mb-4" id="sourceTabs">
-      <a role="tab" class="tab tab-active" id="srcTabTemplate">From Template</a>
-      <a role="tab" class="tab" id="srcTabAnalyze">From URL</a>
-      <a role="tab" class="tab" id="srcTabFeed">Another Feed</a>
+    <div role="tablist" class="tabs tabs-boxed mb-4 flex-nowrap overflow-x-auto" id="sourceTabs">
+      <a role="tab" class="tab whitespace-nowrap flex-nowrap" id="srcTabSuggested">Suggested<span class="ml-1 hidden" id="srcTabSuggestedCount"></span></a>
+      <a role="tab" class="tab tab-active whitespace-nowrap flex-nowrap" id="srcTabTemplate">From Template</a>
+      <a role="tab" class="tab whitespace-nowrap flex-nowrap" id="srcTabAnalyze">From URL</a>
+      <a role="tab" class="tab whitespace-nowrap flex-nowrap" id="srcTabFeed">Another Feed</a>
+    </div>
+
+    <!-- Suggested Tab: sources this feed's model rates well -->
+    <div id="sourceTabSuggested" class="hidden">
+      <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-1 sm:gap-3 mb-3">
+        <p class="text-sm text-base-content/60" id="suggestedIntro">
+          Sources your upvoted articles point to, checked against what this feed's
+          model thinks you'd like.
+        </p>
+        <button class="btn btn-ghost btn-xs flex-shrink-0 self-start -ml-2 sm:ml-0" id="suggestedRefreshBtn">Check for more</button>
+      </div>
+      <div class="max-h-[60vh] overflow-y-auto" id="suggestedList"></div>
     </div>
 
     <!-- Template Tab -->

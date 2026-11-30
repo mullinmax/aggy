@@ -108,6 +108,8 @@ function bindControls() {
   $('loadMoreBtn').onclick = () => { itemSkip += PAGE_SIZE; loadFeedItems(); };
 
   $('addSourceBtn').onclick = openAddSourceModal;
+  $('srcTabSuggested').onclick = () => switchSourceTab('suggested');
+  $('suggestedRefreshBtn').onclick = refreshSuggestions;
   $('srcTabTemplate').onclick = () => switchSourceTab('template');
   $('srcTabAnalyze').onclick = () => switchSourceTab('analyze');
   $('srcTabFeed').onclick = () => switchSourceTab('feed');
@@ -3588,6 +3590,8 @@ function confirmDeleteSource(source) {
 }
 
 function switchSourceTab(tab) {
+  $('srcTabSuggested').classList.toggle('tab-active', tab === 'suggested');
+  $('sourceTabSuggested').classList.toggle('hidden', tab !== 'suggested');
   $('srcTabTemplate').classList.toggle('tab-active', tab === 'template');
   $('srcTabAnalyze').classList.toggle('tab-active', tab === 'analyze');
   $('srcTabFeed').classList.toggle('tab-active', tab === 'feed');
@@ -4361,6 +4365,130 @@ function openAddSourceModal() {
   clearTemplateSelection();
   resetAnalyzeTab();
   searchTemplates();
+  switchSourceTab('template');
+  // open on the suggestions when there are some; otherwise stay on templates
+  loadSuggestions().then((count) => { if (count) switchSourceTab('suggested'); });
+}
+
+// ---------- suggested sources ----------
+
+let suggestionPoll = null;
+
+// Renders the Suggested tab and returns how many suggestions there are.
+async function loadSuggestions() {
+  const list = $('suggestedList');
+  const badge = $('srcTabSuggestedCount');
+  if (!currentFeed) return 0;
+  const feedHash = currentFeed.feed_name_hash;
+  let data;
+  try {
+    data = await sdk.suggestionList({ feed_name_hash: feedHash });
+  } catch (err) {
+    render(list, h('div', { class: 'p-4 text-center text-sm text-base-content/50' }, 'Couldn\'t load suggestions'));
+    return 0;
+  }
+  if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return 0;
+  const { suggestions, votes, votes_needed: needed, checking } = data;
+  badge.textContent = `(${suggestions.length})`;
+  badge.classList.toggle('hidden', !suggestions.length);
+  $('suggestedRefreshBtn').disabled = checking || votes < needed;
+  $('suggestedRefreshBtn').textContent = checking ? 'Checking…' : 'Check for more';
+
+  clearTimeout(suggestionPoll);
+  if (checking) suggestionPoll = setTimeout(loadSuggestions, 5000);
+
+  if (!suggestions.length) {
+    let message;
+    if (votes < needed) {
+      const more = needed - votes;
+      message = `Vote on ${more} more article${more === 1 ? '' : 's'} in this feed and Aggy will start suggesting sources for it.`;
+    } else if (checking) {
+      message = 'Looking for sources now. This can take a minute.';
+    } else if (data.last_checked_at) {
+      message = `Nothing to suggest right now. Last checked ${timeAgo(data.last_checked_at)}.`;
+    } else {
+      message = 'No suggestions yet. Aggy looks once a day, or press "Check for more".';
+    }
+    render(list, h('div', { class: 'p-6 text-center text-sm text-base-content/50 border border-base-300 rounded-lg' }, message));
+    return 0;
+  }
+  render(list, suggestions.map(suggestionCard));
+  return suggestions.length;
+}
+
+function suggestionCard(s) {
+  const origin = s.followed_in_feed_name
+    ? `Suggested from ${s.followed_in_feed_name}`
+    : s.found_in_feed_name ? `Found through ${s.found_in_feed_name}` : null;
+  const titles = (s.titles || []).filter(Boolean);
+  const nameInput = h('input', {
+    type: 'text', class: 'input input-bordered input-sm w-full hidden mt-2', value: s.label,
+    'aria-label': 'Source name',
+  });
+  const addBtn = h('button', { class: 'btn btn-primary btn-xs' }, 'Add');
+  addBtn.onclick = () => addSuggestion(s, nameInput, addBtn);
+  return h('div', { class: 'p-3 bg-base-200 border border-base-300 rounded-lg mb-2 last:mb-0' },
+    h('div', { class: 'flex flex-col sm:flex-row sm:items-start justify-between gap-2' },
+      h('div', { class: 'min-w-0' },
+        h('div', { class: 'font-medium text-sm flex items-center gap-2 flex-wrap' },
+          s.label,
+          !s.followed_in_feed_name && h('span', { class: 'badge badge-sm badge-ghost whitespace-nowrap' }, s.source_type),
+          origin && h('span', { class: 'badge badge-sm badge-info badge-outline whitespace-nowrap' }, origin)),
+        h('div', { class: 'text-xs text-base-content/70 mt-1' },
+          `${s.sample_hits} of its last ${s.sample_size} posts would rank in the top half of this feed.`),
+        h('div', { class: 'text-xs text-base-content/50 mt-0.5' }, s.why),
+        titles.length ? h('ul', { class: 'text-xs text-base-content/50 mt-1 list-disc ml-4' },
+          titles.map((t) => h('li', { class: 'truncate' }, t))) : null),
+      h('div', { class: 'flex gap-1 flex-shrink-0 -ml-2 sm:ml-0' },
+        h('button', {
+          class: 'btn btn-ghost btn-xs',
+          title: "Don't suggest this source again",
+          onclick: () => dismissSuggestion(s),
+        }, 'Not interested'),
+        addBtn)),
+    nameInput);
+}
+
+async function addSuggestion(s, nameInput, btn) {
+  btn.disabled = true;
+  try {
+    await sdk.suggestionAdd({
+      feed_name_hash: currentFeed.feed_name_hash,
+      candidate_key: s.candidate_key,
+      source_name: nameInput.value.trim() || s.label,
+    });
+    toast(`Source "${nameInput.value.trim() || s.label}" added`);
+    loadSuggestions();
+    loadSources();
+    setTimeout(loadSources, 5000);
+  } catch (err) {
+    btn.disabled = false;
+    // most likely a name clash: let the person pick another name
+    nameInput.classList.remove('hidden');
+    nameInput.focus();
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function dismissSuggestion(s) {
+  try {
+    await sdk.suggestionDismiss({
+      feed_name_hash: currentFeed.feed_name_hash,
+      candidate_key: s.candidate_key,
+    });
+    loadSuggestions();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function refreshSuggestions() {
+  try {
+    await sdk.suggestionRefresh({ feed_name_hash: currentFeed.feed_name_hash });
+    setTimeout(loadSuggestions, 500);
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
 }
 
 async function searchTemplates() {
