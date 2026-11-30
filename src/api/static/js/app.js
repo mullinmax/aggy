@@ -108,11 +108,11 @@ function bindControls() {
   $('loadMoreBtn').onclick = () => { itemSkip += PAGE_SIZE; loadFeedItems(); };
 
   $('addSourceBtn').onclick = openAddSourceModal;
-  $('srcTabSuggested').onclick = () => switchSourceTab('suggested');
   $('suggestedRefreshBtn').onclick = refreshSuggestions;
-  $('srcTabTemplate').onclick = () => switchSourceTab('template');
-  $('srcTabAnalyze').onclick = () => switchSourceTab('analyze');
-  $('srcTabFeed').onclick = () => switchSourceTab('feed');
+  $('srcOptTemplate').onclick = () => switchSourceTab('template');
+  $('srcOptAnalyze').onclick = () => switchSourceTab('analyze');
+  $('srcOptFeed').onclick = () => switchSourceTab('feed');
+  $('addSourceBackBtn').onclick = sourceViewBack;
   $('analyzeForm').onsubmit = handleAddByUrl;
   $('analyzeBackBtn').onclick = resetAnalyzeTab;
   $('analyzeAddBtn').onclick = handleCreateAnalyzedSource;
@@ -3590,16 +3590,46 @@ function confirmDeleteSource(source) {
   });
 }
 
+// The Add Source window is a home view (suggestions plus the other ways to
+// add a source) and one view per way. 'suggested' is the home view too.
+const SOURCE_VIEW_TITLES = {
+  home: 'Add Source',
+  template: 'Choose a template',
+  analyze: 'Add from a URL',
+  feed: 'Add another feed',
+};
+let sourceView = 'home';
+
 function switchSourceTab(tab) {
-  $('srcTabSuggested').classList.toggle('tab-active', tab === 'suggested');
-  $('sourceTabSuggested').classList.toggle('hidden', tab !== 'suggested');
-  $('srcTabTemplate').classList.toggle('tab-active', tab === 'template');
-  $('srcTabAnalyze').classList.toggle('tab-active', tab === 'analyze');
-  $('srcTabFeed').classList.toggle('tab-active', tab === 'feed');
+  if (tab === 'suggested') tab = 'home';
+  sourceView = tab;
+  $('sourceTabHome').classList.toggle('hidden', tab !== 'home');
   $('sourceTabTemplate').classList.toggle('hidden', tab !== 'template');
   $('sourceTabAnalyze').classList.toggle('hidden', tab !== 'analyze');
   $('sourceTabFeed').classList.toggle('hidden', tab !== 'feed');
+  $('addSourceBackBtn').classList.toggle('hidden', tab === 'home');
+  updateSourceTitle();
+  $('addSourceBody').scrollTop = 0;
   if (tab === 'feed') loadFeedSourceOptions();
+}
+
+function updateSourceTitle() {
+  $('addSourceTitle').textContent = sourceView === 'template' && selectedTemplate
+    ? `Configure ${selectedTemplate.user_friendly_name || selectedTemplate.name}`
+    : SOURCE_VIEW_TITLES[sourceView];
+}
+
+// The header's back arrow: one step back inside a view that has steps,
+// otherwise back to the home view.
+function sourceViewBack() {
+  if (sourceView === 'template' && selectedTemplate) {
+    clearTemplateSelection();
+  } else if (sourceView === 'analyze' && $('analyzeInputStep').classList.contains('hidden')) {
+    resetAnalyzeTab();
+  } else {
+    switchSourceTab('home');
+  }
+  $('addSourceBody').scrollTop = 0;
 }
 
 // List the user's other feeds as candidate feed-sources. The current feed and
@@ -3629,7 +3659,7 @@ async function loadFeedSourceOptions() {
           h('div', { class: 'text-xs text-base-content/50' },
             `${f.feed_item_count ?? 0} article${(f.feed_item_count ?? 0) === 1 ? '' : 's'}`)),
         h('button', {
-          class: 'btn btn-primary btn-xs flex-shrink-0',
+          class: 'btn btn-primary btn-sm flex-shrink-0',
           onclick: (e) => handleAddFeedSource(f, e.currentTarget),
         }, 'Add'))));
   } catch (err) {
@@ -3732,8 +3762,8 @@ async function handleAddByUrl(e) {
         template_name_hash: detected.template_name_hash,
       };
       $('analyzeFeedNotice').textContent = isVideo
-        ? '✓ Recognized as a video listing — read as metadata only, nothing is downloaded.'
-        : '✓ Detected an RSS/Atom feed — no scraping needed.';
+        ? '✓ Recognized as a video listing. Read as metadata only, nothing is downloaded.'
+        : '✓ Detected an RSS/Atom feed. No scraping needed.';
       $('analyzeFeedUrlLabel').textContent = isVideo ? 'Listing URL' : 'Feed URL';
       $('analyzeFeedName').value = detected.suggested_source_name || '';
       $('analyzeFeedUrl').textContent = detectedFeed.url;
@@ -4366,33 +4396,56 @@ function openAddSourceModal() {
   clearTemplateSelection();
   resetAnalyzeTab();
   searchTemplates();
-  switchSourceTab('template');
-  // open on the suggestions when there are some; otherwise stay on templates
-  loadSuggestions().then((count) => { if (count) switchSourceTab('suggested'); });
+  // hold the home view back until we know whether there are suggestions, so
+  // it doesn't rearrange itself under the person's finger
+  $('sourceHomeLoading').classList.remove('hidden');
+  $('sourceSuggestedSection').classList.add('hidden');
+  $('sourceOptionsSection').classList.add('hidden');
+  switchSourceTab('home');
+  loadSuggestions();
+}
+
+// Lay out the home view. With suggestions they lead, and the other ways to
+// add a source sit in a compact row pinned below them; without, the other
+// ways lead as full cards and the suggestions shrink to a line of status
+// text underneath.
+function layoutSourceHome(hasSuggestions) {
+  $('sourceHomeLoading').classList.add('hidden');
+  $('sourceSuggestedSection').classList.remove('hidden');
+  $('sourceOptionsSection').classList.remove('hidden');
+  $('sourceSuggestedSection').classList.toggle('order-last', !hasSuggestions);
+  $('sourceOptionsSection').toggleAttribute('data-compact', hasSuggestions);
+  $('suggestedIntro').classList.toggle('hidden', !hasSuggestions);
+  $('suggestedHeading').textContent = hasSuggestions ? 'Suggested for this feed' : 'Suggestions';
+  $('sourceOptionsHeading').textContent = hasSuggestions
+    ? 'Or add one yourself' : 'How do you want to add a source?';
 }
 
 // ---------- suggested sources ----------
 
 let suggestionPoll = null;
 
-// Renders the Suggested tab and returns how many suggestions there are.
+// Renders the suggestions on the home view and returns how many there are.
 async function loadSuggestions() {
   const list = $('suggestedList');
   const badge = $('srcTabSuggestedCount');
-  if (!currentFeed) return 0;
+  if (!currentFeed) { layoutSourceHome(false); return 0; }
   const feedHash = currentFeed.feed_name_hash;
   let data;
   try {
     data = await sdk.suggestionList({ feed_name_hash: feedHash });
   } catch (err) {
-    render(list, h('div', { class: 'p-4 text-center text-sm text-base-content/50' }, 'Couldn\'t load suggestions'));
+    render(list, h('div', { class: 'text-sm text-base-content/50' }, 'Couldn\'t load suggestions'));
+    layoutSourceHome(false);
     return 0;
   }
   if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return 0;
   const { suggestions, votes, votes_needed: needed, checking } = data;
-  badge.textContent = `(${suggestions.length})`;
+  badge.textContent = suggestions.length;
   badge.classList.toggle('hidden', !suggestions.length);
   $('suggestedRefreshBtn').disabled = checking || votes < needed;
+  // with too few votes there is nothing to check; the message below says so
+  $('suggestedRefreshBtn').classList.toggle('hidden', votes < needed);
   $('suggestedRefreshBtn').textContent = checking ? 'Checking…' : 'Check for more';
 
   clearTimeout(suggestionPoll);
@@ -4410,10 +4463,12 @@ async function loadSuggestions() {
     } else {
       message = 'No suggestions yet. Aggy looks once a day, or press "Check for more".';
     }
-    render(list, h('div', { class: 'p-6 text-center text-sm text-base-content/50 border border-base-300 rounded-lg' }, message));
+    render(list, h('div', { class: 'text-sm text-base-content/50' }, message));
+    layoutSourceHome(false);
     return 0;
   }
   render(list, suggestions.map(suggestionCard));
+  layoutSourceHome(true);
   return suggestions.length;
 }
 
@@ -4426,7 +4481,7 @@ function suggestionCard(s) {
     type: 'text', class: 'input input-bordered input-sm w-full hidden mt-2', value: s.label,
     'aria-label': 'Source name',
   });
-  const addBtn = h('button', { class: 'btn btn-primary btn-xs' }, 'Add');
+  const addBtn = h('button', { class: 'btn btn-primary btn-sm px-5' }, 'Add');
   addBtn.onclick = () => addSuggestion(s, nameInput, addBtn);
   return h('div', { class: 'p-3 bg-base-200 border border-base-300 rounded-lg mb-2 last:mb-0' },
     h('div', { class: 'flex flex-col sm:flex-row sm:items-start justify-between gap-2' },
@@ -4440,9 +4495,9 @@ function suggestionCard(s) {
         h('div', { class: 'text-xs text-base-content/50 mt-0.5' }, s.why),
         titles.length ? h('ul', { class: 'text-xs text-base-content/50 mt-1 list-disc ml-4' },
           titles.map((t) => h('li', { class: 'truncate' }, t))) : null),
-      h('div', { class: 'flex gap-1 flex-shrink-0 -ml-2 sm:ml-0' },
+      h('div', { class: 'flex gap-1 flex-shrink-0 justify-end' },
         h('button', {
-          class: 'btn btn-ghost btn-xs',
+          class: 'btn btn-ghost btn-sm',
           title: "Don't suggest this source again",
           onclick: () => dismissSuggestion(s),
         }, 'Not interested'),
@@ -4523,17 +4578,17 @@ async function selectTemplate(hash) {
     const tmpl = await sdk.sourceTemplateGet({ name_hash: hash });
     selectedTemplate = tmpl;
     // swap the modal from browse mode to a clean configure view
-    $('addSourceTitle').textContent = `Configure ${tmpl.user_friendly_name || tmpl.name}`;
+    updateSourceTitle();
     // keep the provenance visible while configuring: which service will fetch
     // this, from which site, and how it will be read
     render($('templateAbout'),
       h('div', { class: 'flex items-center gap-2 flex-wrap' }, ...templateBadges(tmpl)),
       tmpl.site_domain && h('div', { class: 'text-xs text-base-content/40 mt-1' }, tmpl.site_domain),
       tmpl.description && h('div', { class: 'text-xs text-base-content/50 mt-1' }, tmpl.description));
-    $('sourceTabs').classList.add('hidden');
-    $('templateSearch').classList.add('hidden');
+    $('templateSearchBar').classList.add('hidden');
     $('templateList').classList.add('hidden');
     $('templateParams').classList.remove('hidden');
+    $('addSourceBody').scrollTop = 0;
     const nameInput = $('templateSourceName');
     const baseName = tmpl.user_friendly_name || tmpl.name || '';
     nameInput.value = baseName;
@@ -4595,9 +4650,8 @@ function templateParamField(key, param, current) {
 
 function clearTemplateSelection() {
   selectedTemplate = null;
-  $('addSourceTitle').textContent = 'Add Source';
-  $('sourceTabs').classList.remove('hidden');
-  $('templateSearch').classList.remove('hidden');
+  updateSourceTitle();
+  $('templateSearchBar').classList.remove('hidden');
   $('templateList').classList.remove('hidden');
   $('templateParams').classList.add('hidden');
 }
