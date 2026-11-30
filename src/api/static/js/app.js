@@ -614,6 +614,7 @@ const MODEL_LABELS = {
   ridge: 'Linear model (ridge)',
   logistic: 'Logistic regression',
   svr: 'Support vector regression',
+  svr_prior_blend: 'SVR blended with source and author prior',
   random_forest: 'Random forest',
   gradient_boost: 'Gradient boosting',
   neural_net: 'Neural net (shallow)',

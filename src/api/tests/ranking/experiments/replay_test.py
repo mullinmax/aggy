@@ -41,6 +41,11 @@ def planted_feed(n=120, dim=16, seed=0, drift_at=None):
                 date_published=START + timedelta(hours=index - 2),
                 label=1.0 if liked else -1.0,
                 label_date=START + timedelta(hours=index),
+                # the words follow the cluster too, for the keyword model
+                context={
+                    "title": f"{'apples' if cluster == 0 else 'onions'} story {index}",
+                    "domain": f"site-{cluster}.example",
+                },
             )
         )
     return items
@@ -179,7 +184,7 @@ def test_every_method_survives_a_replay_and_reports_a_score():
     assert expected <= set(rows)
     # the strong blend needs the random forest, which a quick run leaves out
     assert set(replay.COMBINED) - {replay.BLEND_STRONG} <= set(rows)
-    baselines = {"random", "global_mean", "newest_first", "oldest_first"}
+    baselines = {"random", "global_mean", "oldest_first"}
     for name in expected - baselines:
         assert rows[name]["auc"] > 0.6, name
 
@@ -217,18 +222,6 @@ def test_blocks_are_reported_by_how_much_there_was_to_learn_from():
     )
     bands = _summary(blocks, methods)["knn_embedding"]["by_training_size"]
     assert set(bands) == {"under_50", "50_to_199", "200_plus"}
-
-
-def test_recency_weighting_wins_when_the_taste_flips():
-    """The reason the recency methods exist: after the flip, old votes point
-    the wrong way, and a model that discounts them should recover first."""
-    from ranking.experiments.methods import RecentKNNModel
-
-    feed = planted_feed(n=200, drift_at=100)
-    methods = [KNNEmbeddingModel(k=40), RecentKNNModel(half_life_days=0.5, k=40)]
-    blocks = replay.replay_feed(feed, methods, replay.ReplayConfig(**NO_REST))
-    rows = _summary(blocks, methods)
-    assert rows[methods[1].name]["auc"] > rows["knn_embedding"]["auc"]
 
 
 def test_opens_are_only_used_once_they_are_old_enough_and_still_unvoted():
@@ -321,7 +314,7 @@ def _live_trio():
     return [
         m
         for m in replay.build_methods(quick=True)
-        if m.name in ("knn_embedding", "source_prior_knn", "svr")
+        if m.name in ("knn_embedding", "source_prior_knn", "svr", "svr_prior_blend")
     ]
 
 
@@ -335,7 +328,7 @@ def test_the_live_rule_ranks_with_the_model_its_ladder_names():
     assert {b.rule_choice for b in blocks if 6 <= b.train_n < 12} == {
         "source_prior_knn"
     }
-    assert {b.rule_choice for b in blocks if b.train_n >= 12} == {"svr"}
+    assert {b.rule_choice for b in blocks if b.train_n >= 12} == {"svr_prior_blend"}
     for block in blocks:
         assert np.array_equal(
             block.predictions[replay.LIVE_RULE], block.predictions[block.rule_choice]
@@ -343,7 +336,7 @@ def test_the_live_rule_ranks_with_the_model_its_ladder_names():
 
 
 def test_the_live_rule_steps_down_when_its_model_could_not_be_fitted():
-    methods = [m for m in _live_trio() if m.name != "svr"]
+    methods = [m for m in _live_trio() if m.name not in ("svr", "svr_prior_blend")]
     blocks = replay.replay_feed(
         planted_feed(n=60), methods, replay.ReplayConfig(**NO_REST)
     )

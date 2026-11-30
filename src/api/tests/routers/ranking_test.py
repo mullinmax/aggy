@@ -343,7 +343,7 @@ def test_rerank_and_stats(
     stats = response.json()
     assert {m["model_name"] for m in stats["models"]} >= {
         "global_mean",
-        "source_mean",
+        "source_prior_knn",
         "knn_embedding",
     }
     assert any(m["chosen"] for m in stats["models"])

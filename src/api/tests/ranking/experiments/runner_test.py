@@ -13,6 +13,7 @@ from db.item_open import engagement_summary, record_open, record_seconds
 from db.item_state import ItemState
 from ranking.engine import chosen_model_name
 from ranking.experiments import replay, runner
+
 from tests.testing_utils import build_api_request_args
 
 SECRET_TITLE = "A headline that must never leave the server"
@@ -78,7 +79,8 @@ def test_an_experiment_runs_from_the_queue_and_stores_its_result(
     assert result["mode"] == "quick" and result["scope"] == "all feeds"
     methods = {m["method"]: m for m in result["methods"]}
     assert methods["knn_embedding"]["auc"] > 0.9
-    assert "taste_profile" in methods and "live_picker" in methods
+    assert "taste_profile" in methods and "live_rule" in methods
+    assert "live_picker" not in methods
     assert result["feeds"][0]["feed"] == "Feed 1"
     assert result["feeds"][0]["labels"] == 24
 
@@ -102,12 +104,29 @@ def test_a_result_explains_its_feeds_and_counts_what_each_rule_picked(
     runner.experiment_job()
     result = runner.get_experiment(existing_user.name_hash, experiment_id)["result"]
 
-    assert result["format"] == 2
+    assert result["format"] == 3
+    assert result["baseline"] == "live_rule"
     methods = {m["method"] for m in result["methods"]}
-    assert {"live_rule", "blend_svr_prior", "svr_vote_time_age"} <= methods
+    assert {
+        "live_rule",
+        "svr_prior_blend",
+        "blend_svr_prior",
+        "stacked_blend",
+        "shortlist_picker",
+        "svr_rich",
+    } <= methods
     blocks = result["blocks"]
     assert sum(result["picker_choices"]["live_rule"].values()) == blocks
-    assert sum(result["picker_choices"]["live_picker"].values()) == blocks
+    assert sum(result["picker_choices"]["shortlist_picker"].values()) == blocks
+
+    # the new facts reached the methods: every article has a title, a domain
+    # and a body, and one source carried each of them
+    features = result["feeds"][0]["features"]
+    assert features["coverage"]["title"] == 1.0
+    assert features["coverage"]["domain"] == 1.0
+    assert features["coverage"]["body"] == 1.0
+    assert features["coverage"]["distinct_domains"] == 1
+    assert "title_length" in features["signal_alone"]
 
     found = result["feeds"][0]["diagnostics"]
     assert found["coverage"]["text_embedding"] == 1.0
