@@ -68,3 +68,24 @@ def test_extension_page_links_the_download(client):
 
 def test_home_footer_links_the_extension_page(client):
     assert "/browser-extension" in client.get("/app").text
+
+
+def test_app_page_shows_version(client):
+    html = client.get("/app").text
+    assert 'id="appVersion"' in html
+    assert "Aggy v0.0.0-beta" in html
+
+
+def test_display_version_labels(monkeypatch):
+    from routers import web
+
+    def with_build(value):
+        monkeypatch.setattr(
+            web.config, "get", lambda key, default=None: value if key == "BUILD_VERSION" else default
+        )
+        return web.display_version()
+
+    assert with_build("0.3.2") == "v0.3.2"
+    assert with_build("v0.3.2-beta") == "v0.3.2-beta"
+    assert with_build("7a449ae" + "0" * 33) == "dev 7a449ae"
+    assert with_build("") == "dev"
