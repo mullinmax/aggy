@@ -1,6 +1,6 @@
 """Replay a feed's votes in the order they were cast.
 
-The live bake-off (`ranking.models.evaluate_models`) scores a model on votes
+The app's old bake-off (`ranking.models.evaluate_models`) scored a model on votes
 held out at random, which lets it learn from votes cast *after* the one it is
 predicting. The feed never has that luxury: it is always sorted by a model
 that has only seen the past. So this replays history instead. The votes are
@@ -25,21 +25,16 @@ from typing import Callable, Dict, List, Optional, Sequence
 import numpy as np
 
 from ranking.models import (
-    DeepMLPModel,
     GlobalMeanModel,
-    GradientBoostModel,
     ItemFeatures,
     KNNEmbeddingModel,
-    LogisticVoteModel,
-    MLPModel,
     RandomForestModel,
     RandomModel,
-    RidgeModel,
-    SourceMeanModel,
+    SourcePriorKNNModel,
     LIVE_MODEL_LADDER,
     SVRModel,
+    SVRPriorBlendModel,
     VoteModel,
-    evaluate_models,
     live_model_name,
 )
 
@@ -47,40 +42,63 @@ from . import metrics
 from .methods import experiment_models
 
 # Methods the harness builds out of the others' predictions.
-LIVE_PICKER = "live_picker"
-TIME_PICKER = "time_picker"
-BLEND_TOP3 = "blend_top3"
-BLEND_CORE = "blend_core"
 LIVE_RULE = "live_rule"
 BLEND_SVR_PRIOR = "blend_svr_prior"
 BLEND_STRONG = "blend_strong"
+BLEND_TOP3 = "blend_top3"
+STACKED_BLEND = "stacked_blend"
+SHORTLIST_PICKER = "shortlist_picker"
 COMBINED = (
-    LIVE_PICKER,
-    TIME_PICKER,
-    BLEND_TOP3,
-    BLEND_CORE,
     LIVE_RULE,
     BLEND_SVR_PRIOR,
     BLEND_STRONG,
+    BLEND_TOP3,
+    STACKED_BLEND,
+    SHORTLIST_PICKER,
 )
 
-# What every other method is compared against: the model the app's old rule
-# (lowest error on randomly held-out votes) would have been ranking the feed
-# with at that moment. The app now ranks with `live_rule`, which is replayed
-# alongside so the switch itself is checked against what it replaced.
-BASELINE = LIVE_PICKER
+# What every other method is compared against: the rule the app ranks with
+# now. Until format 3 it was the old lowest-error picker, which two rounds
+# showed losing to the fixed rule; it was also most of a run's time, so it is
+# no longer replayed.
+BASELINE = LIVE_RULE
 
 # Live models slow enough to leave out of a quick run.
-_HEAVY_LIVE = {
-    "random_forest",
-    "gradient_boost",
-    "neural_net",
-    "deep_neural_net",
-}
+_HEAVY_LIVE = {"random_forest"}
 
-_BLEND_CORE_MEMBERS = ("knn_embedding", "logistic", "taste_profile", "source_prior_knn")
 _BLEND_SVR_PRIOR_MEMBERS = ("svr", "source_prior_knn")
 _BLEND_STRONG_MEMBERS = ("svr", "source_prior_knn", "random_forest")
+
+# The methods with a claim to some feed or other, which the shortlist picker
+# and the stacked blend choose among and weigh. Kept short on purpose: picking
+# the best of forty on a dozen blocks (round 2's time_picker) mostly picked
+# whichever had been lucky.
+SHORTLIST = (
+    "svr",
+    "source_prior_knn",
+    "svr_prior_blend",
+    "svc_upvote",
+    "taste_profile",
+    "knn_tuned",
+    "svr_rich",
+    "gradient_boost_rich",
+    "text_keywords",
+)
+STACK_MEMBERS = (
+    "svr",
+    "source_prior_knn",
+    "svc_upvote",
+    "taste_profile",
+    "svr_rich",
+    "gradient_boost_rich",
+    "text_keywords",
+)
+# A feed's earlier blocks must hold this many predictions before the stacked
+# blend learns weights from them; until then it weighs its members equally.
+STACK_MIN_ROWS = 40
+# The picker needs this many earlier blocks to choose from; until then it
+# ranks with the live rule.
+PICKER_MIN_BLOCKS = 2
 
 # Training-set size bands a block is reported under, so the result shows
 # which method suits a young feed and which a mature one.
@@ -102,11 +120,6 @@ class ReplayConfig:
     max_blocks: int = 12
     min_block: int = 5
     quick: bool = False
-    # The live picker cross-validates the whole zoo, which costs more than
-    # everything else in a block put together. Re-picking on every block would
-    # be faithful (the app retrains whenever a vote lands) and far too slow, so
-    # it re-picks every few blocks and keeps its choice in between.
-    picker_every: int = 4
     # After each fit, idle for this fraction of the time the fit took. A
     # background experiment should leave the machine room to breathe.
     rest_fraction: float = 0.25
@@ -130,28 +143,23 @@ class Block:
     labels: np.ndarray
     predictions: Dict[str, np.ndarray] = field(default_factory=dict)
     seconds: Dict[str, float] = field(default_factory=dict)
-    # the model the old lowest-error rule had picked when this block was
-    # predicted, and the one the fixed rule picks: counted in the result
-    live_choice: Optional[str] = None
+    # the model the live rule ranked this block with, the one the shortlist
+    # picker chose, and the stacked blend's weights: counted in the result
     rule_choice: Optional[str] = None
+    shortlist_choice: Optional[str] = None
+    stack_weights: Optional[Dict[str, float]] = None
 
 
 def live_models(quick: bool = False) -> List[VoteModel]:
-    """The zoo the app's old picker chose from, built so it cannot take every
-    core. Kept as it was when the picker ranked feeds, so `live_picker` stays
-    the same yardstick from one round of experiments to the next."""
+    """The app's own model zoo, built so it cannot take every core."""
     models: List[VoteModel] = [
         RandomModel(),
         GlobalMeanModel(),
-        SourceMeanModel(),
         KNNEmbeddingModel(),
-        RidgeModel(),
-        LogisticVoteModel(),
+        SourcePriorKNNModel(),
         SVRModel(),
+        SVRPriorBlendModel(),
         RandomForestModel(n_jobs=1),
-        GradientBoostModel(),
-        MLPModel(),
-        DeepMLPModel(),
     ]
     return [m for m in models if not (quick and m.name in _HEAVY_LIVE)]
 
@@ -205,12 +213,39 @@ def _prior_auc(blocks: Sequence[Block], names: Sequence[str]) -> Dict[str, float
     return out
 
 
-def _combine(
-    block: Block,
-    earlier: Sequence[Block],
-    rankable: Sequence[str],
-    live_choice: Optional[str],
-) -> None:
+def _stack_weights(
+    earlier: Sequence[Block], members: Sequence[str]
+) -> Optional[Dict[str, float]]:
+    """Non-negative weights for `members`, fitted on this feed's earlier
+    blocks: how much each one's standardised ranking said about which of those
+    articles were upvoted. Every prediction in those blocks was made before
+    its votes were cast, so this learns from out-of-sample scores only."""
+    from scipy.optimize import nnls
+
+    rows, targets = [], []
+    for block in earlier:
+        if not all(name in block.predictions for name in members):
+            continue
+        if any(np.isnan(block.predictions[name]).any() for name in members):
+            continue
+        rows.append(
+            np.column_stack([_standardise(block.predictions[n]) for n in members])
+        )
+        upvoted = metrics.is_upvote(block.labels).astype(float)
+        targets.append(upvoted - upvoted.mean())
+    if not rows:
+        return None
+    X, y = np.vstack(rows), np.concatenate(targets)
+    if len(y) < STACK_MIN_ROWS or not y.any():
+        return None
+    weights, _ = nnls(X, y)
+    total = weights.sum()
+    if total <= 1e-12:
+        return None
+    return {name: float(w / total) for name, w in zip(members, weights)}
+
+
+def _combine(block: Block, earlier: Sequence[Block], rankable: Sequence[str]) -> None:
     """Add the methods that are made of other methods' predictions."""
     available = [
         name
@@ -220,9 +255,9 @@ def _combine(
     if not available:
         return
 
-    block.live_choice = live_choice
-    if live_choice in block.predictions:
-        block.predictions[LIVE_PICKER] = block.predictions[live_choice]
+    def blend(names, weights=None):
+        stacked = [_standardise(block.predictions[name]) for name in names]
+        return np.average(stacked, axis=0, weights=weights)
 
     # The rule the app ranks with now: a fixed model for the number of votes,
     # handing over to the next rung when that model could not be fitted.
@@ -240,29 +275,33 @@ def _combine(
         # all of its members or nothing: a blend missing one is a different
         # method, and averaging the two under one name would muddy both
         if all(name in available for name in members):
-            block.predictions[combined] = np.mean(
-                [_standardise(block.predictions[name]) for name in members], axis=0
-            )
+            block.predictions[combined] = blend(members)
 
     history = _prior_auc(earlier, available)
     ranked = sorted(history, key=history.get, reverse=True)
+    if len(ranked) >= 3:
+        block.predictions[BLEND_TOP3] = blend(ranked[:3])
 
-    # Choose the single method that ordered this feed's earlier votes best.
-    if ranked:
-        block.predictions[TIME_PICKER] = block.predictions[ranked[0]]
-    elif "knn_embedding" in available:
-        block.predictions[TIME_PICKER] = block.predictions["knn_embedding"]
+    # The shortlist picker: whichever of the few proven methods ordered this
+    # feed's earlier votes best, once there are a couple of blocks to judge
+    # by, and the live rule until then.
+    shortlisted = [name for name in ranked if name in SHORTLIST]
+    if len(earlier) >= PICKER_MIN_BLOCKS and shortlisted:
+        block.shortlist_choice = shortlisted[0]
+    else:
+        block.shortlist_choice = block.rule_choice
+    if block.shortlist_choice in block.predictions:
+        block.predictions[SHORTLIST_PICKER] = block.predictions[block.shortlist_choice]
 
-    core = [name for name in _BLEND_CORE_MEMBERS if name in available]
-    if core:
-        block.predictions[BLEND_CORE] = np.mean(
-            [_standardise(block.predictions[name]) for name in core], axis=0
-        )
-
-    members = ranked[:3] if len(ranked) >= 3 else core
-    if members:
-        block.predictions[BLEND_TOP3] = np.mean(
-            [_standardise(block.predictions[name]) for name in members], axis=0
+    # The stacked blend: the shortlist's core, weighted by what each one said
+    # about this feed's earlier votes, or equally until there is enough of
+    # that to learn from.
+    members = [name for name in STACK_MEMBERS if name in available]
+    if len(members) >= 2:
+        weights = _stack_weights(earlier, members)
+        block.stack_weights = weights
+        block.predictions[STACKED_BLEND] = blend(
+            members, None if weights is None else [weights[n] for n in members]
         )
 
 
@@ -307,7 +346,6 @@ def replay_feed(
     rankable = [m.name for m in methods if m.rankable]
 
     blocks: List[Block] = []
-    live_choice: Optional[str] = None
 
     def rest(elapsed: float) -> None:
         pause = min(elapsed * config.rest_fraction, config.max_rest_seconds)
@@ -381,22 +419,7 @@ def replay_feed(
             block.seconds[model.name] = elapsed
             rest(elapsed)
 
-        if index % config.picker_every == 0:
-            if should_stop is not None and should_stop():
-                raise Cancelled()
-            if on_progress is not None:
-                on_progress(index, n_blocks, LIVE_PICKER)
-            began = time.monotonic()
-            try:
-                stats = evaluate_models(train, models=live_models(config.quick))
-                live_choice = next((s.model_name for s in stats if s.chosen), None)
-            except Exception:
-                live_choice = None
-            elapsed = time.monotonic() - began
-            block.seconds[LIVE_PICKER] = elapsed
-            rest(elapsed)
-
-        _combine(block, blocks, rankable, live_choice)
+        _combine(block, blocks, rankable)
         blocks.append(block)
 
     return blocks

@@ -16,6 +16,7 @@ Experiments read votes and write only their own row. They do not touch the
 predictions the feed is sorted by, or the model it was last trained with.
 """
 
+import json
 import logging
 import os
 from collections import Counter
@@ -23,6 +24,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 from psycopg2.extras import Json
 
@@ -34,7 +36,7 @@ from db.task_run import KIND_PREDICTION_EXPERIMENT, task_run
 from ranking import engine
 from ranking.models import ItemFeatures
 
-from . import diagnostics, replay
+from . import diagnostics, replay, rich
 from .llm_judge import LLMJudgeModel
 
 STATUS_QUEUED = "queued"
@@ -50,7 +52,7 @@ MODES = (MODE_QUICK, MODE_FULL)
 
 # Bumped when the shape of a stored result changes, so a result pasted out of
 # an old run can be told apart from a new one.
-RESULT_FORMAT = 2
+RESULT_FORMAT = 3
 
 # An account may have this many experiments waiting or running. They are
 # worked one at a time, so a longer queue is only a longer wait.
@@ -79,19 +81,25 @@ _NOTES = [
     "ndcg10: graded ranking quality over the top 10 (upvote 2, neutral 1, downvote 0).",
     "three_way_accuracy and mae are only given for methods whose scores are on "
     "the vote scale.",
-    "vs_baseline compares a method with live_picker on exactly the same "
-    "predictions. Ranges are 95% over resampled blocks.",
-    "live_picker: the app's old rule, lowest error on randomly held-out votes. "
-    "live_rule: the rule the app ranks with now (svr from 12 votes, "
-    "source_prior_knn from 6, knn_embedding below). picker_choices counts the "
-    "blocks each rule ranked with each model.",
-    "time_picker: best ranking on the feed's earlier blocks. blend_*: averages "
-    "of several methods' rankings.",
-    "From format 2, the articles being predicted are aged as of the start of "
-    "their block, not as of their own vote, which the feed could not have "
-    "known. svr_vote_time_age is the svr given the vote-time age anyway: the "
-    "gap between it and svr is how much that difference is worth, and how far "
-    "format 1 scores were flattered by it.",
+    "vs_baseline compares a method with live_rule, the rule the app ranks "
+    "with now (svr_prior_blend from 12 votes, source_prior_knn from 6, "
+    "knn_embedding below), on exactly the same predictions. Ranges are 95% "
+    "over resampled blocks.",
+    "Format 3 dropped the old lowest-error picker (live_picker) and the "
+    "methods two rounds showed losing, so its scores compare with format 2 "
+    "method by method but not by vs_baseline.",
+    "blend_*: averages of several methods' standardised rankings. "
+    "stacked_blend weighs its members by how well each ranked the feed's "
+    "earlier blocks. shortlist_picker ranks with whichever of a few proven "
+    "methods did best on the feed's earlier blocks. picker_choices counts "
+    "what each rule chose.",
+    "svr_plus_<group> is the svr given one group of new facts (targets: "
+    "learned source, author and link-domain averages; time: publish hour and "
+    "weekday; length; popularity: sources carrying it and duplicate copies; "
+    "media: video, gif, gallery, link). svr_rich and gradient_boost_rich read "
+    "them all. text_keywords ranks by words in the title and excerpt.",
+    "feeds[].features.signal_alone is how well each plain fact orders the "
+    "feed's votes on its own, folded so 0.5 is no signal either way.",
     "feeds[].diagnostics describes each feed's votes in counts and shares "
     "only. similar_votes.nearest_agrees against agreement_by_chance says "
     "whether similar articles get similar votes at all.",
@@ -298,11 +306,32 @@ def _diagnose(feed: Feed, labeled: List[ItemFeatures]) -> Optional[dict]:
 
 
 def _picker_choices(blocks) -> dict:
-    """How many blocks each rule ranked with each model."""
+    """How many blocks each rule ranked with each model, and the stacked
+    blend's average weight per member over the blocks it learned weights in."""
+    weights: dict[str, list[float]] = {}
+    for block in blocks:
+        for name, weight in (block.stack_weights or {}).items():
+            weights.setdefault(name, []).append(weight)
     return {
-        "live_picker": dict(Counter(b.live_choice or "none" for b in blocks)),
         "live_rule": dict(Counter(b.rule_choice or "none" for b in blocks)),
+        "shortlist_picker": dict(Counter(b.shortlist_choice or "none" for b in blocks)),
+        "stacked_blend_weights": {
+            name: round(float(sum(v) / len(v)), 3) for name, v in weights.items()
+        },
     }
+
+
+def _feature_report(labeled: List[ItemFeatures]) -> Optional[dict]:
+    """Which of the round 3 facts the feed's votes carry, and how well each
+    plain one orders them alone. Counts and scores only."""
+    try:
+        return {
+            "coverage": rich.context_coverage(labeled),
+            "signal_alone": rich.feature_signal(labeled),
+        }
+    except Exception as e:
+        logging.exception(f"Experiment feature report failed: {e}")
+        return {"error": "feature report could not be computed"}
 
 
 def _load_opened(feed: Feed) -> List[ItemFeatures]:
@@ -341,6 +370,83 @@ def _load_texts(feed: Feed, url_hashes: List[str]) -> Dict[str, tuple]:
             (url_hashes,),
         )
         return {r["url_hash"]: (r["title"], r["excerpt"]) for r in cur.fetchall()}
+
+
+_CONTEXT_SQL = (
+    "SELECT i.url_hash, i.url, i.domain, i.title, i.excerpt, i.media, i.body_chars,"
+    " char_length(i.excerpt) AS excerpt_chars, ("
+    "  SELECT COUNT(*) FROM source_items si"
+    "  WHERE si.user_hash = %(user)s AND si.item_url_hash = i.url_hash"
+    " ) AS source_count, ("
+    "  SELECT COUNT(*) FROM item_duplicates m"
+    "  WHERE m.user_hash = d.user_hash AND m.group_hash = d.group_hash"
+    " ) AS duplicate_count "
+    "FROM items i "
+    "LEFT JOIN item_duplicates d ON d.user_hash = %(user)s"
+    " AND d.item_url_hash = i.url_hash AND d.group_hash IS NOT NULL "
+    "WHERE i.url_hash = ANY(%(hashes)s)"
+)
+
+
+def _media_kinds(media) -> dict[str, int]:
+    if isinstance(media, str):
+        try:
+            media = json.loads(media)
+        except (TypeError, ValueError):
+            return {}
+    kinds: dict[str, int] = {}
+    for entry in media or []:
+        if isinstance(entry, dict) and entry.get("type"):
+            kind = entry["type"]
+            # a stream or an embed plays like a video
+            kind = "video" if kind in ("stream", "embed") else kind
+            kinds[kind] = kinds.get(kind, 0) + 1
+    return kinds
+
+
+def _link_domain(row) -> str | None:
+    """Where the article really comes from: the site a link post points at
+    when it is one, else the item's own domain, else its URL's host."""
+    media = row.get("media")
+    if isinstance(media, str):
+        try:
+            media = json.loads(media)
+        except (TypeError, ValueError):
+            media = None
+    for entry in media or []:
+        if isinstance(entry, dict) and entry.get("type") == "link":
+            if entry.get("domain"):
+                return str(entry["domain"]).lower()
+    host = urlparse(row.get("url") or "").netloc
+    domain = row.get("domain") or host
+    return domain.lower().removeprefix("www.") if domain else None
+
+
+def _attach_context(feed: Feed, items: list[ItemFeatures]) -> None:
+    """Fill each article's `context` with what the round 3 methods read (see
+    `rich`). The title and excerpt stay in memory for the run only."""
+    if not items:
+        return
+    with get_db_con() as cur:
+        cur.execute(
+            _CONTEXT_SQL,
+            {"user": feed.user_hash, "hashes": [i.url_hash for i in items]},
+        )
+        rows = {r["url_hash"]: r for r in cur.fetchall()}
+    for item in items:
+        row = rows.get(item.url_hash)
+        if row is None:
+            continue
+        item.context = {
+            "domain": _link_domain(row),
+            "title": row.get("title"),
+            "excerpt": row.get("excerpt"),
+            "excerpt_chars": row.get("excerpt_chars") or 0,
+            "content_chars": row.get("body_chars") or 0,
+            "source_count": row.get("source_count") or 0,
+            "duplicate_count": row.get("duplicate_count") or 0,
+            "media_kinds": _media_kinds(row.get("media")),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +502,9 @@ class _Progress:
         return self._stopped
 
 
-def _feed_summary(index: int, labeled, blocks, rows, diagnosis=None) -> dict:
+def _feed_summary(
+    index: int, labeled, blocks, rows, diagnosis=None, features=None
+) -> dict:
     labels = [float(i.label) for i in labeled]
     by_method = {r["method"]: r["auc"] for r in rows}
     summary = {
@@ -410,6 +518,7 @@ def _feed_summary(index: int, labeled, blocks, rows, diagnosis=None) -> dict:
         "auc_by_method": by_method,
         "picker_choices": _picker_choices(blocks),
         "diagnostics": diagnosis,
+        "features": features,
     }
     if not blocks:
         summary["skipped"] = "too few dated votes to replay"
@@ -456,6 +565,7 @@ def run_experiment(
     for index, feed in enumerate(targets):
         progress.feed_index = index
         labeled = labeled_by_feed[feed.name_hash]
+        _attach_context(feed, labeled)
         extra = []
         if use_llm:
             texts = _load_texts(feed, [i.url_hash for i in labeled])
@@ -483,6 +593,7 @@ def run_experiment(
                 blocks,
                 replay.summarize(blocks, calibrated, n_boot=0),
                 _diagnose(feed, labeled),
+                _feature_report(labeled),
             )
         )
 

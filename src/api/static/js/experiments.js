@@ -14,6 +14,17 @@ const EXPERIMENT_LIST_LIMIT = 10;
 const EXPERIMENT_METHOD_LABELS = {
   live_picker: 'Old rule: lowest test error',
   live_rule: 'What the app uses today',
+  svr_prior_blend: 'Blend: SVR + source prior (live)',
+  stacked_blend: 'Blend weighted by this feed',
+  shortlist_picker: 'Pick the best of the proven few',
+  svr_plus_targets: 'SVR + learned source, author, domain',
+  svr_plus_time: 'SVR + publish hour and weekday',
+  svr_plus_length: 'SVR + title and article length',
+  svr_plus_popularity: 'SVR + how many sources carried it',
+  svr_plus_media: 'SVR + video, gif, gallery, link',
+  svr_rich: 'SVR + every new fact',
+  gradient_boost_rich: 'Boosted trees + every new fact',
+  text_keywords: 'Keywords in title and excerpt',
   blend_svr_prior: 'Blend: SVR + source prior',
   blend_strong: 'Blend: SVR + source prior + forest',
   oldest_first: 'Oldest first (baseline)',
@@ -48,7 +59,9 @@ const EXPERIMENT_METHOD_LABELS = {
   llm_judge: 'Language model judge',
 };
 
-const EXPERIMENT_BASELINE = 'live_picker';
+// Results before format 3 were compared with the old picker and do not say
+// so; later ones name their baseline.
+const experimentBaseline = (result) => (result && result.baseline) || 'live_picker';
 
 let experimentTimer = null;
 let experimentRows = [];
@@ -205,8 +218,8 @@ function experimentStatusLine(e) {
 const experimentScore = (v, digits = 3) => (v == null ? '·' : v.toFixed(digits));
 const experimentPct = (v) => (v == null ? '·' : `${Math.round(v * 100)}%`);
 
-function experimentVerdict(row) {
-  if (row.method === EXPERIMENT_BASELINE) {
+function experimentVerdict(row, baseline) {
+  if (row.method === baseline) {
     return h('span', { class: 'badge badge-ghost badge-xs' }, 'baseline');
   }
   const versus = row.vs_baseline;
@@ -228,12 +241,13 @@ function experimentResultView(result) {
     return h('p', { class: 'text-xs text-base-content/60 mt-2' },
       'Not enough votes to replay yet. A feed needs at least 15 votes.');
   }
+  const baseline = experimentBaseline(result);
   const row = (m) =>
-    h('tr', { class: m.method === EXPERIMENT_BASELINE ? 'bg-primary/10' : '' },
+    h('tr', { class: m.method === baseline ? 'bg-primary/10' : '' },
       h('td', { class: 'text-xs' }, experimentMethodLabel(m.method)),
       h('td', { class: 'text-xs text-right' }, experimentScore(m.auc)),
       h('td', { class: 'text-xs text-right' }, experimentPct(m.top5_hit_rate)),
-      h('td', { class: 'text-xs text-right' }, experimentVerdict(m)),
+      h('td', { class: 'text-xs text-right' }, experimentVerdict(m, baseline)),
       h('td', { class: 'text-xs text-right text-base-content/50' },
         m.seconds_per_fit == null ? '·' : `${m.seconds_per_fit.toFixed(2)}s`));
   const opens = result.engagement ? result.engagement.opens_recorded : 0;
@@ -258,8 +272,8 @@ function experimentResultView(result) {
             }, 'Top 5'),
             h('th', {
               class: 'text-right',
-              title: 'Ranking score compared with the old rule (lowest test error), on the same votes',
-            }, 'vs today'),
+              title: `Ranking score compared with ${experimentMethodLabel(baseline).toLowerCase()}, on the same votes`,
+            }, baseline === 'live_rule' ? 'vs today' : 'vs old rule'),
             h('th', { class: 'text-right', title: 'Average time to train once' }, 'Fit'))),
         h('tbody', {}, result.methods.map(row)))),
     h('textarea', {

@@ -67,8 +67,8 @@ def _predicted_by(feed):
         (5, "knn_embedding"),
         (6, "source_prior_knn"),
         (11, "source_prior_knn"),
-        (12, "svr"),
-        (5000, "svr"),
+        (12, "svr_prior_blend"),
+        (5000, "svr_prior_blend"),
     ],
 )
 def test_the_rule_climbs_with_the_number_of_votes(votes, model):
@@ -109,9 +109,9 @@ def test_a_comparison_reports_every_model_but_the_rule_still_chooses(
     stats = rank_feed(existing_feed, bakeoff=True)
 
     assert {s.model_name for s in stats} == {m.name for m in all_models()}
-    assert [s.model_name for s in stats if s.chosen] == ["svr"]
+    assert [s.model_name for s in stats if s.chosen] == ["svr_prior_blend"]
     assert any(s.mae is not None for s in stats if not s.chosen)
-    assert _predicted_by(existing_feed) == {"svr"}
+    assert _predicted_by(existing_feed) == {"svr_prior_blend"}
 
 
 def test_a_retrain_keeps_the_last_comparisons_figures(existing_user, existing_feed):
@@ -125,8 +125,8 @@ def test_a_retrain_keeps_the_last_comparisons_figures(existing_user, existing_fe
     rank_feed(existing_feed)
 
     after = {row["model_name"]: row for row in load_model_stats(existing_feed)}
-    assert chosen_model_name(existing_feed) == "svr"
-    assert [name for name, row in after.items() if row["chosen"]] == ["svr"]
+    assert chosen_model_name(existing_feed) == "svr_prior_blend"
+    assert [name for name, row in after.items() if row["chosen"]] == ["svr_prior_blend"]
     assert {name: row["mae"] for name, row in after.items()} == before
     assert training_summary(existing_feed)["trained_labels"] == len(items) + len(more)
 
@@ -150,12 +150,13 @@ def test_a_feed_ranked_by_the_old_picker_is_moved_onto_the_rule_once(
     existing_user, existing_feed
 ):
     """Feeds trained before the rule existed carry whichever model had the
-    lowest error. They are retrained without waiting for a new vote."""
+    lowest error, or the plain SVR the rule used before the blend. They are
+    retrained without waiting for a new vote."""
     _voted(existing_user, existing_feed, 14)
     rank_feed(existing_feed, bakeoff=True)
     with engine.get_db_con() as cur:
         cur.execute(
-            "UPDATE ranking_model_stats SET chosen = (model_name = 'ridge') "
+            "UPDATE ranking_model_stats SET chosen = (model_name = 'svr') "
             "WHERE user_hash = %s AND feed_hash = %s",
             (existing_feed.user_hash, existing_feed.name_hash),
         )
@@ -164,8 +165,8 @@ def test_a_feed_ranked_by_the_old_picker_is_moved_onto_the_rule_once(
 
     feed_ranking_job()
 
-    assert chosen_model_name(existing_feed) == "svr"
-    assert _predicted_by(existing_feed) == {"svr"}
+    assert chosen_model_name(existing_feed) == "svr_prior_blend"
+    assert _predicted_by(existing_feed) == {"svr_prior_blend"}
     assert existing_feed.name not in {f.name for f in feeds_needing_training()}
 
 
@@ -197,4 +198,4 @@ def test_an_explanation_uses_the_rule_before_anything_was_trained(
         for f in engine.load_feed_features(existing_feed, labeled_only=True)
         if f.label is not None
     ]
-    assert _winner_model(existing_feed, labeled).name == "svr"
+    assert _winner_model(existing_feed, labeled).name == "svr_prior_blend"

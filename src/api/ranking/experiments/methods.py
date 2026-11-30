@@ -9,9 +9,11 @@ method that only produces an ordering (a similarity, a margin) sets this False
 and is scored on ranking metrics alone; an error in "votes" would be
 meaningless for it.
 
-`scope` -- "feed" methods learn from the feed being replayed. "account" methods
-learn from the votes of every feed the account has, which is the point of them:
-a small feed borrowing from a large one.
+`scope` -- "feed" methods learn from the feed being replayed. An "account"
+method would learn from the votes of every feed the account has; the three
+that tried it (kNN, ridge and logistic on all feeds) did worse than their
+single-feed versions in two rounds and were dropped, but the replay still
+supports the scope.
 
 `heavy` -- slow enough to leave out of a quick run.
 
@@ -23,19 +25,13 @@ from datetime import datetime, timezone
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC, SVR
+from sklearn.svm import SVC
 
 from ranking.models import (
     ItemFeatures,
     KNNEmbeddingModel,
-    LogisticVoteModel,
-    RidgeModel,
-    SourcePriorKNNModel,
     SVRModel,
     VoteModel,
     _aux_vector,
@@ -68,20 +64,6 @@ def _as_utc(moment: Optional[datetime]) -> Optional[datetime]:
     if moment is not None and moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment
-
-
-def _recency_weights(items: Sequence[ItemFeatures], half_life_days: float):
-    """Weight per item that halves for every `half_life_days` between its vote
-    and the newest vote in the set. An undated vote is treated as the oldest."""
-    dates = [_as_utc(i.label_date) for i in items]
-    known = [d for d in dates if d is not None]
-    if not known:
-        return np.ones(len(items))
-    newest, oldest = max(known), min(known)
-    ages = np.asarray(
-        [((newest - (d or oldest)).total_seconds()) / 86400.0 for d in dates]
-    )
-    return np.power(0.5, ages / half_life_days)
 
 
 def _score_from_probability(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -173,107 +155,6 @@ class TasteProfileModel(ExperimentModel):
         return scores, np.full(len(items), 0.3)
 
 
-class MultiInterestModel(ExperimentModel):
-    """Several taste vectors instead of one.
-
-    A single average blurs unrelated interests into a point that is close to
-    none of them. This clusters the upvoted articles into a few groups (and the
-    rest into a few more) and scores an article by its closest liked group
-    against its closest not-liked group."""
-
-    name = "multi_interest"
-    min_labels = 16
-    calibrated = False
-
-    def __init__(self, per_cluster: int = 8, max_clusters: int = 6, seed: int = 0):
-        self.per_cluster = per_cluster
-        self.max_clusters = max_clusters
-        self.seed = seed
-
-    def _centres(self, rows: np.ndarray) -> Optional[np.ndarray]:
-        if len(rows) == 0:
-            return None
-        k = int(np.clip(len(rows) // self.per_cluster, 1, self.max_clusters))
-        if k == 1:
-            centres = rows.mean(axis=0, keepdims=True)
-        else:
-            centres = (
-                KMeans(n_clusters=k, n_init=3, random_state=self.seed)
-                .fit(rows)
-                .cluster_centers_
-            )
-        norms = np.linalg.norm(centres, axis=1, keepdims=True)
-        return centres / np.where(norms > 0, norms, 1.0)
-
-    def fit(self, items):
-        self.dim = _embedding_dim(items, "embedding")
-        self.liked = self.other = None
-        if not self.dim:
-            return
-        rows, present = _unit_embeddings(items, self.dim)
-        up = metrics.is_upvote(_labels(items))
-        self.liked = self._centres(rows[up & present])
-        self.other = self._centres(rows[~up & present])
-
-    def predict(self, items):
-        scores = np.zeros(len(items))
-        if self.dim:
-            rows, _ = _unit_embeddings(items, self.dim)
-            if self.liked is not None:
-                scores += (rows @ self.liked.T).max(axis=1)
-            if self.other is not None:
-                scores -= (rows @ self.other.T).max(axis=1)
-        return scores, np.full(len(items), 0.3)
-
-
-# ---------------------------------------------------------------------------
-# recency
-
-
-class RecentKNNModel(ExperimentModel):
-    """Nearest voted articles, with recent votes counting for more.
-
-    The live kNN treats a vote from last year exactly like one from yesterday.
-    Here a neighbour's say is its similarity times a weight that halves every
-    `half_life_days`, so the model follows a taste that moves."""
-
-    def __init__(self, half_life_days: float = 30.0, k: int = 10):
-        self.half_life_days = half_life_days
-        self.k = k
-        self.name = f"knn_recent_{int(half_life_days)}d"
-
-    def fit(self, items):
-        self.dim = _embedding_dim(items, "embedding")
-        labels = _labels(items)
-        self.fallback = float(labels.mean()) if len(labels) else 0.0
-        self.matrix = None
-        if not self.dim:
-            return
-        rows, present = _unit_embeddings(items, self.dim)
-        if not present.any():
-            return
-        self.matrix = rows[present]
-        self.labels = labels[present]
-        self.weights = _recency_weights(items, self.half_life_days)[present]
-
-    def predict(self, items):
-        scores = np.full(len(items), self.fallback)
-        confs = np.full(len(items), 0.05)
-        if self.matrix is None:
-            return scores, confs
-        rows, present = _unit_embeddings(items, self.dim)
-        k = min(self.k, len(self.labels))
-        for index in np.flatnonzero(present):
-            sims = self.matrix @ rows[index]
-            top = np.argpartition(sims, -k)[-k:]
-            weights = np.clip(sims[top], 0.0, None) * self.weights[top]
-            if weights.sum() <= 1e-9:
-                continue
-            scores[index] = float(np.dot(weights, self.labels[top]) / weights.sum())
-            confs[index] = float(np.clip(sims[top].max(), 0.0, 1.0))
-        return scores, confs
-
-
 class _MatrixModel(ExperimentModel):
     """Shared plumbing for methods that learn from the same design matrix the
     live sklearn models use (embeddings, side features, neighbour votes)."""
@@ -297,30 +178,6 @@ class _MatrixModel(ExperimentModel):
         return _design_matrix(
             items, self.dim, self.image_dim, self.now, self.neighbor_labels
         )
-
-
-class RecentRidgeModel(_MatrixModel):
-    """The live ridge regression, with recent votes weighted more heavily."""
-
-    min_labels = 5
-
-    def __init__(self, half_life_days: float = 30.0, alpha: float = 10.0):
-        self.half_life_days = half_life_days
-        self.alpha = alpha
-        self.name = f"ridge_recent_{int(half_life_days)}d"
-
-    def fit(self, items):
-        X = self._prepare(items)
-        weights = _recency_weights(items, self.half_life_days)
-        self.scaler = StandardScaler().fit(X)
-        self.model = Ridge(alpha=self.alpha).fit(
-            self.scaler.transform(X), _labels(items), sample_weight=weights
-        )
-
-    def predict(self, items):
-        raw = self.model.predict(self.scaler.transform(self._matrix(items)))
-        scores = np.clip(raw, -1.0, 1.0)
-        return scores, np.clip(0.1 + 0.8 * np.abs(scores), 0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -355,158 +212,6 @@ class _UpvoteClassifier(_MatrixModel):
             return _score_from_probability(np.full(len(items), self.constant))
         X = self._transform(self._matrix(items))
         return _score_from_probability(self.clf.predict_proba(X)[:, 1])
-
-
-class LogisticNeighborsModel(_UpvoteClassifier):
-    """The live logistic model, plus the neighbour-vote features.
-
-    Every other matrix model in the zoo is told how you voted on an article's
-    nearest neighbours. The logistic one never was. This is that model with the
-    gap closed, to see whether it mattered."""
-
-    name = "logistic_neighbors"
-    min_labels = 8
-
-    def _build(self):
-        return LogisticRegression(C=1.0, max_iter=1000)
-
-
-class PCALogisticModel(_UpvoteClassifier):
-    """Logistic regression on a compressed embedding.
-
-    A text embedding has hundreds of dimensions and a feed has far fewer votes,
-    so a linear model on the raw vector mostly fits noise. Projecting onto the
-    few directions the voted articles actually vary along first leaves it far
-    fewer ways to be wrong."""
-
-    name = "pca_logistic"
-    min_labels = 12
-
-    def __init__(self, components: int = 24):
-        self.components = components
-
-    def _build(self):
-        return LogisticRegression(C=1.0, max_iter=1000)
-
-    def _split(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        return X[:, : self.dim], X[:, self.dim :]
-
-    def _transform_fit(self, X):
-        text, rest = self._split(X)
-        k = int(min(self.components, text.shape[1], max(len(X) - 1, 0)))
-        self.pca = PCA(n_components=k, random_state=0).fit(text) if k >= 1 else None
-        reduced = self.pca.transform(text) if self.pca is not None else text[:, :0]
-        self.scaler = StandardScaler().fit(np.hstack([reduced, rest]))
-        return self.scaler.transform(np.hstack([reduced, rest]))
-
-    def _transform(self, X):
-        text, rest = self._split(X)
-        reduced = self.pca.transform(text) if self.pca is not None else text[:, :0]
-        return self.scaler.transform(np.hstack([reduced, rest]))
-
-
-class GradientBoostClassifierModel(_UpvoteClassifier):
-    """Gradient-boosted trees asked the actual question (upvote or not) rather
-    than asked to regress a vote and hoping the order comes out right."""
-
-    name = "gradient_boost_upvote"
-    min_labels = 45
-    heavy = True
-
-    def _transform_fit(self, X):
-        return X  # trees are scale-invariant
-
-    def _transform(self, X):
-        return X
-
-    def _build(self):
-        return HistGradientBoostingClassifier(
-            max_iter=150,
-            learning_rate=0.1,
-            max_leaf_nodes=15,
-            l2_regularization=1.0,
-            random_state=0,
-        )
-
-
-class ThreeWayModel(_MatrixModel):
-    """Up, neutral and down as three separate outcomes.
-
-    Regression treats "meh" as halfway between a downvote and an upvote. It may
-    not be: an article can be unlike both. This predicts a probability for each
-    and scores an article by P(up) minus P(down)."""
-
-    name = "three_way"
-    min_labels = 12
-
-    def fit(self, items):
-        X = self._prepare(items)
-        self.scaler = StandardScaler().fit(X)
-        labels = _labels(items)
-        y = np.sign(labels).astype(int)
-        if len(np.unique(y)) < 2:
-            self.clf = None
-            self.constant = float(np.clip(labels.mean(), -1.0, 1.0))
-            return
-        self.clf = LogisticRegression(C=1.0, max_iter=1000).fit(
-            self.scaler.transform(X), y
-        )
-
-    def predict(self, items):
-        if self.clf is None:
-            scores = np.full(len(items), self.constant)
-            return scores, np.full(len(items), 0.1)
-        p = self.clf.predict_proba(self.scaler.transform(self._matrix(items)))
-        classes = list(self.clf.classes_)
-        up = p[:, classes.index(1)] if 1 in classes else 0.0
-        down = p[:, classes.index(-1)] if -1 in classes else 0.0
-        scores = np.clip(up - down, -1.0, 1.0)
-        return scores, np.clip(p.max(axis=1), 0.0, 1.0)
-
-
-class PairwiseRankerModel(_MatrixModel):
-    """Learn the order, not the score.
-
-    Trained on pairs of one upvoted article and one that was not: which of the
-    two should rank higher? That is a linear classifier on the difference of
-    their features, and its weights score a single article. The loss it
-    minimises is the number of misordered pairs, which is the ranking AUC the
-    experiments are scored on."""
-
-    name = "pairwise_ranker"
-    min_labels = 12
-    calibrated = False
-
-    def __init__(self, max_pairs: int = 3000, seed: int = 0):
-        self.max_pairs = max_pairs
-        self.seed = seed
-
-    def fit(self, items):
-        X = self._prepare(items)
-        self.scaler = StandardScaler().fit(X)
-        Xs = self.scaler.transform(X)
-        up = np.flatnonzero(metrics.is_upvote(_labels(items)))
-        rest = np.flatnonzero(~metrics.is_upvote(_labels(items)))
-        self.weights = None
-        if len(up) == 0 or len(rest) == 0:
-            return
-        rng = np.random.default_rng(self.seed)
-        n_pairs = int(min(self.max_pairs, len(up) * len(rest)))
-        winners = rng.choice(up, n_pairs)
-        losers = rng.choice(rest, n_pairs)
-        diffs = Xs[winners] - Xs[losers]
-        # each pair is seen from both sides, so the classes are balanced and
-        # the boundary passes through the origin (hence no intercept)
-        flip = rng.random(n_pairs) < 0.5
-        diffs[flip] *= -1.0
-        clf = LogisticRegression(C=0.1, max_iter=500, fit_intercept=False)
-        self.weights = clf.fit(diffs, (~flip).astype(int)).coef_[0]
-
-    def predict(self, items):
-        if self.weights is None:
-            return np.zeros(len(items)), np.full(len(items), 0.05)
-        scores = self.scaler.transform(self._matrix(items)) @ self.weights
-        return scores, np.full(len(items), 0.3)
 
 
 # ---------------------------------------------------------------------------
@@ -572,15 +277,6 @@ class TunedKNNModel(_TunedModel):
         return KNNEmbeddingModel(k=int(value))
 
 
-class TunedRidgeModel(_TunedModel):
-    name = "ridge_tuned"
-    min_labels = 16
-    candidates = (1.0, 10.0, 100.0, 1000.0)
-
-    def _make(self, value):
-        return RidgeModel(alpha=float(value))
-
-
 class TunedSVRModel(_TunedModel):
     """The live SVR with its one stiffness setting chosen per feed."""
 
@@ -593,57 +289,7 @@ class TunedSVRModel(_TunedModel):
 
 
 # ---------------------------------------------------------------------------
-# taking the SVR apart: which of the things it reads is doing the work
-
-
-class SVRTextOnlyModel(ExperimentModel):
-    """The SVR on the article's text embedding and nothing else: no age, no
-    source, no author, no picture, no neighbours' votes."""
-
-    name = "svr_text_only"
-    min_labels = 12
-
-    def fit(self, items):
-        self.dim = _embedding_dim(items, "embedding")
-        X, _ = _unit_embeddings(items, self.dim)
-        self.scaler = StandardScaler().fit(X)
-        self.model = SVR(kernel="rbf").fit(self.scaler.transform(X), _labels(items))
-
-    def predict(self, items):
-        X, _ = _unit_embeddings(items, self.dim)
-        scores = np.clip(self.model.predict(self.scaler.transform(X)), -1.0, 1.0)
-        return scores, np.clip(0.1 + 0.8 * np.abs(scores), 0.0, 1.0)
-
-
-class SVRNoNeighborsModel(_MatrixModel):
-    """The SVR without the votes cast on an article's nearest neighbours."""
-
-    name = "svr_no_neighbors"
-    min_labels = 12
-    use_neighbors = False
-
-    def fit(self, items):
-        X = self._prepare(items)
-        self.scaler = StandardScaler().fit(X)
-        self.model = SVR(kernel="rbf").fit(self.scaler.transform(X), _labels(items))
-
-    def predict(self, items):
-        raw = self.model.predict(self.scaler.transform(self._matrix(items)))
-        scores = np.clip(raw, -1.0, 1.0)
-        return scores, np.clip(0.1 + 0.8 * np.abs(scores), 0.0, 1.0)
-
-
-class SVRVoteTimeAgeModel(SVRModel):
-    """The SVR, told how old each article was at the moment it was voted on.
-
-    The feed can never know that ahead of time, so this is not a candidate. It
-    is a measurement: the gap between this and `svr` is how much of a score an
-    article's age at vote time can account for on its own, and so how far to
-    trust any earlier result that was computed this way."""
-
-    name = "svr_vote_time_age"
-    rankable = False
-    sees_vote_time = True
+# yardsticks and a classifier on the SVR's kernel
 
 
 class SideFeaturesModel(_UpvoteClassifier):
@@ -689,31 +335,6 @@ class SVCUpvoteModel(_MatrixModel):
 
 
 # ---------------------------------------------------------------------------
-# account-wide: the same models, fitted on the votes of every feed you have
-
-
-class AccountKNNModel(KNNEmbeddingModel):
-    name = "account_knn"
-    scope = "account"
-    calibrated = True
-    heavy = False
-
-
-class AccountRidgeModel(RidgeModel):
-    name = "account_ridge"
-    scope = "account"
-    calibrated = True
-    heavy = False
-
-
-class AccountLogisticModel(LogisticVoteModel):
-    name = "account_logistic"
-    scope = "account"
-    calibrated = True
-    heavy = False
-
-
-# ---------------------------------------------------------------------------
 # opens: articles you opened and never voted on, read as a quiet "neutral"
 
 
@@ -742,34 +363,23 @@ class OpensAsNeutralModel(ExperimentModel):
 
 
 def experiment_models() -> List[VoteModel]:
-    """Every new candidate, cheapest first. The live zoo is added by the
-    replay harness, which also builds the methods that combine other methods
-    (the pickers and the blends)."""
+    """Every candidate that is not in the live zoo, cheapest first. The live
+    zoo is added by the replay harness, which also builds the methods that
+    combine other methods (the live rule, the blends and the picker).
+
+    Kept from earlier rounds: what won on at least one feed (taste_profile,
+    knn_tuned, svr_tuned, svc_upvote), the age and side-feature yardsticks,
+    and the opens method still waiting on enough recorded opens. Round 3's
+    richer features and new model kinds come from `rich`."""
+    from .rich import rich_models
+
     return [
-        NewestFirstModel(),
         OldestFirstModel(),
         TasteProfileModel(),
-        MultiInterestModel(),
-        RecentKNNModel(30.0),
-        RecentRidgeModel(7.0),
-        RecentRidgeModel(30.0),
-        RecentRidgeModel(90.0),
-        LogisticNeighborsModel(),
-        PCALogisticModel(),
-        ThreeWayModel(),
-        PairwiseRankerModel(),
-        SourcePriorKNNModel(),
         TunedKNNModel(),
-        TunedRidgeModel(),
         TunedSVRModel(),
-        SVRTextOnlyModel(),
-        SVRNoNeighborsModel(),
-        SVRVoteTimeAgeModel(),
         SideFeaturesModel(),
         SVCUpvoteModel(),
-        AccountKNNModel(),
-        AccountRidgeModel(),
-        AccountLogisticModel(),
-        GradientBoostClassifierModel(),
+        *rich_models(),
         OpensAsNeutralModel(),
     ]

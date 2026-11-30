@@ -6,21 +6,33 @@ import numpy as np
 import pytest
 
 from ranking.models import (
-    DeepMLPModel,
+    LIVE_MODEL_LADDER,
     GlobalMeanModel,
-    GradientBoostModel,
     ItemFeatures,
     KNNEmbeddingModel,
-    LogisticVoteModel,
-    MLPModel,
     RandomForestModel,
     RandomModel,
-    RidgeModel,
     SVRModel,
-    SourceMeanModel,
+    SVRPriorBlendModel,
+    SourcePriorKNNModel,
+    _SklearnModel,
     all_models,
     evaluate_models,
+    live_model_name,
 )
+from sklearn.linear_model import Ridge
+
+
+class LinearProbe(_SklearnModel):
+    """A plain linear model on the shared design matrix. The live zoo no
+    longer has one, but a linear fit is still the clearest way to check that a
+    feature reaches the matrix the models learn from."""
+
+    name = "linear_probe"
+    min_labels = 5
+
+    def _build_estimator(self):
+        return Ridge(alpha=10.0)
 
 
 def make_item(idx, embedding, label=None, source="src", author="alice"):
@@ -61,21 +73,6 @@ def test_global_mean_predicts_mean():
     assert (confs >= 0).all() and (confs <= 1).all()
 
 
-def test_source_mean_separates_sources():
-    items = [
-        make_item(0, [1], label=1.0, source="good"),
-        make_item(1, [1], label=1.0, source="good"),
-        make_item(2, [1], label=-1.0, source="bad"),
-        make_item(3, [1], label=-1.0, source="bad"),
-    ]
-    model = SourceMeanModel()
-    model.fit(items)
-    scores, _ = model.predict(
-        [make_item(4, [1], source="good"), make_item(5, [1], source="bad")]
-    )
-    assert scores[0] > 0 > scores[1]
-
-
 def test_knn_predicts_nearest_vote():
     items = two_cluster_data()
     model = KNNEmbeddingModel()
@@ -98,20 +95,6 @@ def test_knn_without_embedding_falls_back():
     assert confs[0] <= 0.1
 
 
-def test_ridge_learns_direction():
-    items = two_cluster_data(n=40)
-    model = RidgeModel()
-    model.fit(items)
-    scores, _ = model.predict(
-        [
-            make_item(100, [5, 0, 0, 0, 0, 0, 0, 0]),
-            make_item(101, [-5, 0, 0, 0, 0, 0, 0, 0]),
-        ]
-    )
-    assert scores[0] > 0 > scores[1]
-    assert (np.abs(scores) <= 1).all()
-
-
 def test_image_embedding_is_a_distinct_feature():
     """With identical text, the image embedding alone must move the score, so
     the picture is genuinely weighed apart from the words and the has-image
@@ -128,7 +111,7 @@ def test_image_embedding_is_a_distinct_feature():
                 label=1.0 if liked else -1.0,
             )
         )
-    model = RidgeModel()
+    model = LinearProbe()
     model.fit(items)
     same_text = np.array([0.3, 0.3])
     liked = ItemFeatures(
@@ -151,7 +134,7 @@ def test_missing_image_embedding_is_backward_compatible():
     """A feed with no image embeddings still trains and predicts (the image
     block is simply zero-width)."""
     items = two_cluster_data(n=20)  # none carry an image embedding
-    model = RidgeModel()
+    model = LinearProbe()
     model.fit(items)
     scores, _ = model.predict(_up_down_probes())
     assert scores[0] > 0 > scores[1]
@@ -162,47 +145,6 @@ def _up_down_probes():
         make_item(100, [5, 0, 0, 0, 0, 0, 0, 0]),
         make_item(101, [-5, 0, 0, 0, 0, 0, 0, 0]),
     ]
-
-
-def test_mlp_learns_direction():
-    items = two_cluster_data(n=40)
-    model = MLPModel(epochs=200)
-    model.fit(items)
-    scores, _ = model.predict(_up_down_probes())
-    assert scores[0] > 0 > scores[1]
-
-
-def test_mlp_accepts_multiple_hidden_layers():
-    # a bare int and an explicit stack are both valid ways to size the net
-    assert MLPModel(hidden=16).hidden == (16,)
-    model = MLPModel(hidden=(12, 8), epochs=200)
-    assert model.hidden == (12, 8)
-    model.fit(two_cluster_data(n=40))
-    scores, confs = model.predict(_up_down_probes())
-    assert scores[0] > 0 > scores[1]
-    assert (confs >= 0).all() and (confs <= 1).all()
-
-
-def test_deep_mlp_learns_direction():
-    # three hidden layers of ReLU units still recover the separation
-    items = two_cluster_data(n=60)
-    model = DeepMLPModel(hidden=(32, 16, 8), epochs=400)
-    assert len(model.hidden) == 3
-    model.fit(items)
-    scores, confs = model.predict(_up_down_probes())
-    assert scores[0] > 0 > scores[1]
-    assert (np.abs(scores) <= 1).all()
-    assert (confs >= 0).all() and (confs <= 1).all()
-
-
-def test_logistic_learns_direction():
-    items = two_cluster_data(n=40)
-    model = LogisticVoteModel()
-    model.fit(items)
-    scores, confs = model.predict(_up_down_probes())
-    assert scores[0] > 0 > scores[1]
-    assert (np.abs(scores) <= 1).all()
-    assert (confs >= 0).all() and (confs <= 1).all()
 
 
 def test_svr_learns_direction():
@@ -225,14 +167,52 @@ def test_random_forest_learns_direction():
     assert (confs >= 0).all() and (confs <= 1).all()
 
 
-def test_gradient_boost_learns_direction():
+def test_svr_prior_blend_learns_direction():
     items = two_cluster_data(n=40)
-    model = GradientBoostModel(max_iter=60)
+    model = SVRPriorBlendModel()
     model.fit(items)
     scores, confs = model.predict(_up_down_probes())
     assert scores[0] > 0 > scores[1]
     assert (np.abs(scores) <= 1).all()
     assert (confs >= 0).all() and (confs <= 1).all()
+
+
+def test_svr_prior_blend_hears_the_source_when_the_text_says_nothing():
+    """Identical text everywhere: only the source-and-author half of the blend
+    has anything to go on, and it must still come through."""
+    items = [
+        make_item(
+            i, [1, 0], label=1.0 if i % 2 else -1.0, source="good" if i % 2 else "bad"
+        )
+        for i in range(40)
+    ]
+    model = SVRPriorBlendModel()
+    model.fit(items)
+    scores, _ = model.predict(
+        [make_item(100, [1, 0], source="good"), make_item(101, [1, 0], source="bad")]
+    )
+    assert scores[0] > scores[1]
+
+
+def test_svr_prior_blend_scores_a_batch_the_same_as_one_article():
+    """The live feed scores new articles a few at a time, so a score must not
+    depend on what else is in the batch."""
+    items = two_cluster_data(n=40)
+    model = SVRPriorBlendModel()
+    model.fit(items)
+    probes = _up_down_probes()
+    together, _ = model.predict(probes)
+    alone = [model.predict([p])[0][0] for p in probes]
+    assert together == pytest.approx(alone)
+
+
+def test_live_ladder_uses_the_blend_once_there_are_votes_for_it():
+    assert LIVE_MODEL_LADDER[0] == "svr_prior_blend"
+    assert live_model_name(12) == "svr_prior_blend"
+    assert live_model_name(8) == "source_prior_knn"
+    assert live_model_name(3) == "knn_embedding"
+    assert {m.name for m in all_models()} >= set(LIVE_MODEL_LADDER)
+    assert SourcePriorKNNModel.min_labels < SVRPriorBlendModel.min_labels
 
 
 def test_random_model_predicts_in_range_and_reproducibly():
@@ -277,20 +257,13 @@ def test_evaluate_models_reports_all_and_picks_one():
 
 
 def test_evaluate_all_models_when_well_labeled():
-    # with plenty of votes every model (including the deep net) should be
+    # with plenty of votes every model (including the forest) should be
     # eligible, produce real metrics, and one winner is chosen
     items = two_cluster_data(n=60)
     stats = evaluate_models(items)
     by_name = {s.model_name: s for s in stats}
     assert set(by_name) == {m.name for m in all_models()}
-    for name in (
-        "logistic",
-        "svr",
-        "random_forest",
-        "gradient_boost",
-        "neural_net",
-        "deep_neural_net",
-    ):
+    for name in ("svr", "svr_prior_blend", "random_forest", "source_prior_knn"):
         assert by_name[name].mae is not None, f"{name} produced no metrics"
     chosen = [s for s in stats if s.chosen]
     assert len(chosen) == 1
@@ -303,8 +276,8 @@ def test_evaluate_models_with_few_labels():
     items = two_cluster_data(n=3)
     stats = evaluate_models(items)
     by_name = {s.model_name: s for s in stats}
-    assert by_name["neural_net"].mae is None
-    assert by_name["ridge"].mae is None
+    assert by_name["svr"].mae is None
+    assert by_name["random_forest"].mae is None
     assert by_name["knn_embedding"].mae is not None
     assert any(s.chosen for s in stats)
 
@@ -343,7 +316,7 @@ def test_a_removed_picture_is_a_feature_of_its_own():
                 label=-1.0 if gone else 1.0,
             )
         )
-    model = RidgeModel()
+    model = LinearProbe()
     model.fit(items)
 
     same_text = np.array([0.3, 0.3])
@@ -396,7 +369,7 @@ def test_a_neighbours_vote_reaches_the_model():
     items.append(ItemFeatures(url_hash="liked_anchor", embedding=text, label=1.0))
     items.append(ItemFeatures(url_hash="hated_anchor", embedding=text, label=-1.0))
 
-    model = RidgeModel()
+    model = LinearProbe()
     model.fit(items)
 
     near_liked = ItemFeatures(
@@ -470,7 +443,7 @@ def test_the_neighbour_block_sees_only_the_votes_it_was_fitted_on():
         ItemFeatures(url_hash="d", embedding=text, label=-1.0),
         ItemFeatures(url_hash="e", embedding=text, label=1.0),
     ]
-    model = RidgeModel()
+    model = LinearProbe()
     model.fit(fitted)
 
     # "held_out" carries a label, and a neighbour that was never fitted on
