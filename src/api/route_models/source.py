@@ -24,6 +24,9 @@ class SourceRouteModel(BaseRouteModel):
     source_feed_name: Optional[str] = None
     # Which ingest backend reads this source: "rss", "ytdlp", or "html".
     source_kind: str = "rss"
+    # Set when the person chose "stop checking": the source keeps its
+    # articles but is no longer fetched.
+    source_paused_at: Optional[datetime] = None
 
     @classmethod
     def from_db_model(cls, db_model: Source):
@@ -38,6 +41,7 @@ class SourceRouteModel(BaseRouteModel):
             source_color=db_model.color,
             source_feed_hash=db_model.source_feed_hash,
             source_kind=db_model.kind,
+            source_paused_at=db_model.paused_at,
         )
 
     @classmethod
@@ -57,4 +61,5 @@ class SourceRouteModel(BaseRouteModel):
             source_feed_hash=row.get("source_feed_hash"),
             source_feed_name=row.get("source_feed_name"),
             source_kind=row.get("kind") or "rss",
+            source_paused_at=row.get("paused_at"),
         )

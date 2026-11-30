@@ -200,6 +200,11 @@ class AggySDK {
     return this._request("POST", "/feed/rerank", { query: { feed_name_hash } });
   }
 
+  /** Sources in a feed worth reconsidering: quiet, broken, or downvoted */
+  async feedSourceReview({ feed_name_hash }) {
+    return this._request("GET", "/feed/source_review", { query: { feed_name_hash } });
+  }
+
   /** List all sources in a feed */
   async feedSources({ feed_name_hash }) {
     return this._request("GET", "/feed/sources", { query: { feed_name_hash } });
@@ -321,13 +326,23 @@ class AggySDK {
   }
 
   /** Delete a source */
-  async sourceDelete({ feed_name_hash, source_name_hash }) {
-    return this._request("DELETE", "/source/delete", { query: { feed_name_hash, source_name_hash } });
+  async sourceDelete({ feed_name_hash, source_name_hash, remove_articles }) {
+    return this._request("DELETE", "/source/delete", { query: { feed_name_hash, source_name_hash, remove_articles } });
   }
 
   /** Get all items in a source */
   async sourceItems({ feed_name_hash, source_name_hash, skip, limit }) {
     return this._request("GET", "/source/items", { query: { feed_name_hash, source_name_hash, skip, limit } });
+  }
+
+  /** Keep a source the review suggested removing, and stop suggesting it */
+  async sourceKeep({ feed_name_hash, source_name_hash }) {
+    return this._request("POST", "/source/keep", { query: { feed_name_hash, source_name_hash } });
+  }
+
+  /** Stop checking a source, or start again */
+  async sourcePause({ feed_name_hash, source_name_hash, paused }) {
+    return this._request("POST", "/source/pause", { query: { feed_name_hash, source_name_hash, paused } });
   }
 
   /** Re-scrape a source's items for content, media, and embeddings */

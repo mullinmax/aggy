@@ -178,12 +178,14 @@ class Feed(ItemCollection):
 
         # Feed sources (source_feed_hash set) are mirrored by the ingest
         # fan-out, never fetched, so the ingest scheduler skips them here.
+        # Paused sources are left out too: everything that reads this list
+        # fetches or re-scrapes what it returns.
         with self.db_con() as cur:
             cur.execute(
                 "SELECT user_hash, feed_hash, name_hash, name, url, color, "
                 "kind, config FROM sources "
                 "WHERE user_hash = %s AND feed_hash = %s "
-                "AND source_feed_hash IS NULL",
+                "AND source_feed_hash IS NULL AND paused_at IS NULL",
                 (self.user_hash, self.name_hash),
             )
             rows = cur.fetchall()
@@ -212,7 +214,7 @@ class Feed(ItemCollection):
                 "SELECT s.name, s.url, s.name_hash, s.feed_hash, s.last_ingested_at, "
                 "s.last_ingest_error, s.template_name_hash, s.template_parameters, "
                 "s.ingest_interval_minutes, s.color, s.source_feed_hash, s.kind, "
-                "sf.name AS source_feed_name, "
+                "s.paused_at, sf.name AS source_feed_name, "
                 "(SELECT COUNT(*) FROM source_items si "
                 " WHERE si.user_hash = s.user_hash AND si.feed_hash = s.feed_hash "
                 " AND si.source_hash = s.name_hash) AS item_count "

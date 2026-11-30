@@ -94,7 +94,7 @@ def source_ingestion_job() -> None:
         cur.execute(
             "SELECT user_hash, feed_hash, name_hash FROM sources "
             "WHERE next_ingest_at <= NOW() + interval '1 minute' "
-            "AND kind <> ALL(%s) "
+            "AND kind <> ALL(%s) AND paused_at IS NULL "
             "ORDER BY next_ingest_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
             (UNSCHEDULED_KINDS,),
         )

@@ -3230,6 +3230,103 @@ async function loadSources() {
     render(list, h('div', { class: 'text-center py-16 text-base-content/50' }, 'Failed to load sources'));
     toast(err.message, 'alert-error');
   }
+  loadSourceReview();
+}
+
+// ---------- "Consider removing" ----------
+
+const REVIEW_REASON_LABELS = {
+  quiet: 'Gone quiet',
+  broken: 'Broken',
+  downvoted: 'Mostly downvoted',
+};
+
+// Sources the server thinks are no longer earning their place, shown above
+// the source list. Hidden entirely when there are none: a healthy feed
+// shouldn't carry an empty box.
+async function loadSourceReview() {
+  const box = $('sourceReview');
+  if (!currentFeed) return;
+  const feedHash = currentFeed.feed_name_hash;
+  let rows = [];
+  try {
+    rows = await sdk.feedSourceReview({ feed_name_hash: feedHash });
+  } catch (err) {
+    // the review is a suggestion; failing to load it must not cost the list
+    console.warn('Source review failed', err);
+  }
+  if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return;
+  if (!rows.length) {
+    box.classList.add('hidden');
+    render(box);
+    return;
+  }
+  box.classList.remove('hidden');
+  render(box,
+    h('div', { class: 'border border-warning/40 bg-warning/5 rounded-lg p-3' },
+      h('div', { class: 'font-medium text-sm mb-1' }, `Consider removing (${rows.length})`),
+      h('div', { class: 'text-xs text-base-content/60 mb-3' },
+        'These sources have gone quiet, keep failing, or bring in articles you mostly downvote.'),
+      ...rows.map(sourceReviewCard)));
+}
+
+function sourceReviewCard({ source, reasons }) {
+  return h('div', { class: 'flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2 last:mb-0' },
+    h('div', { class: 'min-w-0' },
+      h('div', { class: 'font-medium text-sm flex items-center gap-2 flex-wrap' },
+        h('span', {
+          class: 'inline-block w-2.5 h-2.5 rounded-full flex-shrink-0',
+          style: `background:${sourceColor(source.source_name, source.source_color)}`,
+        }),
+        source.source_name,
+        ...reasons.map((r) => h('span', {
+          class: `badge badge-sm whitespace-nowrap ${r.kind === 'broken' ? 'badge-error' : 'badge-warning'} badge-outline`,
+        }, REVIEW_REASON_LABELS[r.kind] || r.kind))),
+      ...reasons.map((r) => h('div', { class: 'text-xs text-base-content/60 mt-1 break-words' }, r.summary))),
+    h('div', { class: 'flex gap-1 flex-shrink-0 flex-wrap sm:justify-end -ml-2 sm:ml-0' },
+      h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: "Keep this source and don't suggest removing it for 90 days",
+        onclick: () => keepReviewedSource(source),
+      }, 'Keep it'),
+      h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: 'Keep the source and its articles, but stop fetching it',
+        onclick: () => setSourcePaused(source, true),
+      }, 'Stop checking'),
+      h('button', {
+        class: 'btn btn-ghost btn-xs text-error',
+        onclick: () => openRemoveSourceModal(source),
+      }, 'Remove…')));
+}
+
+async function keepReviewedSource(source) {
+  try {
+    await sdk.sourceKeep({
+      feed_name_hash: currentFeed.feed_name_hash,
+      source_name_hash: source.source_name_hash,
+    });
+    toast(`Keeping "${source.source_name}"`);
+    loadSourceReview();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function setSourcePaused(source, paused) {
+  try {
+    await sdk.sourcePause({
+      feed_name_hash: currentFeed.feed_name_hash,
+      source_name_hash: source.source_name_hash,
+      paused,
+    });
+    toast(paused
+      ? `Stopped checking "${source.source_name}"`
+      : `Checking "${source.source_name}" again`);
+    loadSources();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
 }
 
 // "60" -> "every hour", "1440" -> "daily" — for the source list row.
@@ -3252,9 +3349,12 @@ function sourceRow(source) {
     ? `checked ${timeAgo(source.source_last_ingested_at)}`
     : 'not checked yet';
   const interval = intervalLabel(source.source_ingest_interval_minutes);
+  const paused = !!source.source_paused_at;
   const meta = isFeed
     ? `${count} article${count === 1 ? '' : 's'} · shared from another feed`
-    : `${count} article${count === 1 ? '' : 's'} · ${checked}${interval ? ` · checks ${interval}` : ''}`;
+    : paused
+      ? `${count} article${count === 1 ? '' : 's'} · paused ${timeAgo(source.source_paused_at)}`
+      : `${count} article${count === 1 ? '' : 's'} · ${checked}${interval ? ` · checks ${interval}` : ''}`;
   const actions = [
     h('button', {
       class: 'btn btn-ghost btn-xs',
@@ -3272,24 +3372,32 @@ function sourceRow(source) {
       class: 'btn btn-ghost btn-xs',
       onclick: () => openEditSourceModal(source),
     }, 'Edit'));
+    if (paused) {
+      actions.push(h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: 'Start fetching this source again',
+        onclick: () => setSourcePaused(source, false),
+      }, 'Resume'));
+    }
   }
   actions.push(h('button', {
     class: 'btn btn-ghost btn-xs text-error',
-    onclick: () => confirmDeleteSource(source),
+    onclick: () => (isFeed ? confirmDeleteSource(source) : openRemoveSourceModal(source)),
   }, 'Remove'));
-  return h('div', { class: 'flex items-center justify-between gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2' },
-    h('div', { class: 'min-w-0' },
+  return h('div', { class: 'flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2' },
+    h('div', { class: 'min-w-0 w-full sm:w-auto' },
       h('div', { class: 'font-medium text-sm flex items-center gap-2' },
         h('span', {
           class: 'inline-block w-2.5 h-2.5 rounded-full flex-shrink-0',
           style: `background:${sourceColor(source.source_name, source.source_color)}`,
         }),
-        source.source_name),
+        source.source_name,
+        paused && h('span', { class: 'badge badge-sm badge-ghost' }, 'Paused')),
       h('div', { class: 'text-xs text-base-content/40 truncate' }, subtitle),
       h('div', { class: 'text-xs text-base-content/60 mt-1' }, meta),
       source.source_last_ingest_error && h('div', { class: 'text-xs text-error mt-1' },
         `Last check failed: ${source.source_last_ingest_error}`)),
-    h('div', { class: 'flex gap-1 flex-shrink-0' }, ...actions));
+    h('div', { class: 'flex gap-1 flex-shrink-0 flex-wrap -ml-2 sm:ml-0' }, ...actions));
 }
 
 // Jump to the article list showing only this source, by seeding the source
@@ -3419,6 +3527,48 @@ async function handleUpdateSource() {
   } catch (err) {
     toast(err.message, 'alert-error');
   }
+}
+
+// The three ways to let go of a fetched source. A feed source (a mirror of
+// another feed) has no articles of its own and is never fetched, so it keeps
+// the plain confirm below.
+function openRemoveSourceModal(source) {
+  $('removeSourceTitle').textContent = `Remove "${source.source_name}"?`;
+  const feedHash = currentFeed.feed_name_hash;
+  const remove = async (removeArticles) => {
+    try {
+      await sdk.sourceDelete({
+        feed_name_hash: feedHash,
+        source_name_hash: source.source_name_hash,
+        remove_articles: removeArticles,
+      });
+      closeModal('removeSourceModal');
+      toast(removeArticles ? 'Source and its articles removed' : 'Source removed');
+      loadSources();
+    } catch (err) {
+      toast(err.message, 'alert-error');
+    }
+  };
+  $('removeSourceKeepBtn').onclick = () => remove(false);
+  // the only answer here that can't be taken back asks twice
+  const allBtn = $('removeSourceAllBtn');
+  allBtn.dataset.armed = '';
+  allBtn.querySelector('.font-medium').textContent = 'Remove with its articles';
+  allBtn.onclick = () => {
+    if (!allBtn.dataset.armed) {
+      allBtn.dataset.armed = '1';
+      allBtn.querySelector('.font-medium').textContent = 'Click again to remove with its articles';
+      return;
+    }
+    remove(true);
+  };
+  const pauseBtn = $('removeSourcePauseBtn');
+  pauseBtn.classList.toggle('hidden', !!source.source_paused_at);
+  pauseBtn.onclick = async () => {
+    closeModal('removeSourceModal');
+    await setSourcePaused(source, true);
+  };
+  showModal('removeSourceModal');
 }
 
 function confirmDeleteSource(source) {

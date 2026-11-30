@@ -411,6 +411,8 @@
         <button class="btn btn-ghost btn-sm" id="sourcesBackBtn">&larr; Back to articles</button>
         <button class="btn btn-primary btn-sm" id="addSourceBtn">+ Add Source</button>
       </div>
+      <!-- "Consider removing": quiet, broken and downvoted sources -->
+      <div id="sourceReview" class="hidden mb-4"></div>
       <div id="sourceList"></div>
       <div class="mt-8 pt-4 border-t border-base-300 flex justify-end gap-2">
         <button class="btn btn-ghost btn-sm" id="renameFeedBtn">Rename Feed</button>
@@ -807,6 +809,37 @@
 </dialog>
 
 <!-- Confirm Modal -->
+<!-- Removing a source: keep its articles, take them too, or just stop checking -->
+<dialog class="modal" id="removeSourceModal">
+  <div class="modal-box max-w-md">
+    <h3 class="text-lg font-bold" id="removeSourceTitle">Remove source</h3>
+    <div class="flex flex-col gap-2 py-4">
+      <button class="btn btn-outline justify-start h-auto py-2 text-left normal-case" id="removeSourceKeepBtn">
+        <span>
+          <span class="block font-medium">Remove, keep its articles</span>
+          <span class="block text-xs font-normal text-base-content/60">The source goes. Everything it already brought in stays in this feed.</span>
+        </span>
+      </button>
+      <button class="btn btn-outline btn-error justify-start h-auto py-2 text-left normal-case" id="removeSourceAllBtn">
+        <span>
+          <span class="block font-medium">Remove with its articles</span>
+          <span class="block text-xs font-normal text-base-content/60" id="removeSourceAllNote">The source and the articles only it brought in leave this feed. Articles you voted on or saved to a list stay. This can't be undone.</span>
+        </span>
+      </button>
+      <button class="btn btn-ghost justify-start h-auto py-2 text-left normal-case" id="removeSourcePauseBtn">
+        <span>
+          <span class="block font-medium">Stop checking it instead</span>
+          <span class="block text-xs font-normal text-base-content/60">Keep the source and its articles, but don't fetch anything new. You can resume it later.</span>
+        </span>
+      </button>
+    </div>
+    <div class="modal-action mt-0">
+      <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
 <dialog class="modal" id="confirmModal">
   <div class="modal-box max-w-sm">
     <h3 class="text-lg font-bold" id="confirmTitle">Confirm</h3>
