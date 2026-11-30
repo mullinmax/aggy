@@ -20,7 +20,7 @@ from db.base import get_db_con
 from db.propagation import inherit_votes_from_duplicates
 
 from .detect import DuplicateMatch, record_membership
-from .labels import record_label
+from .labels import forget_label, label_for, record_label
 
 # A group built from your own verdict rather than from a signal. Its confidence
 # is a flat 1.0 for the same reason the canonical-URL signal's is: you looked
@@ -162,3 +162,190 @@ def apply_verdict(
     for url_hash in match.rows:
         inherit_votes_from_duplicates(user_hash, url_hash)
     return "grouped"
+
+
+# ---------------------------------------------------------------------------
+# "This is a copy of that one": a merge you asked for by name.
+#
+# The review queue above asks a question about a pair detection chose, so it
+# keeps detection's rules: one pair is not grounds for joining two groups, and
+# joining a group means matching its representative. The duplicate picker is
+# different. You opened an article, said "I have seen this", and picked the
+# other copy yourself, so the merge does what you asked even when detection's
+# rules would have declined it:
+#
+#   * neither article grouped: the two start a group, the earlier published
+#     anchoring it, as everywhere else;
+#   * one grouped: the other joins that group, whichever member you picked;
+#   * both grouped, in different groups: the smaller group folds into the
+#     larger, keeping the larger one's representative, because you just said
+#     the two stories are one story.
+#
+# Every row it changes is returned as it was before, so the page can offer
+# Undo without the server having to remember anything.
+# ---------------------------------------------------------------------------
+
+
+def _row(cur, user_hash: str, url_hash: str) -> dict:
+    cur.execute(
+        "SELECT item_url_hash, group_hash, signal, confidence FROM item_duplicates "
+        "WHERE user_hash = %s AND item_url_hash = %s",
+        (user_hash, url_hash),
+    )
+    row = cur.fetchone()
+    if row is None:
+        # never examined: "no row" and "ungrouped" read the same to the feed
+        return {
+            "item_url_hash": url_hash,
+            "group_hash": None,
+            "signal": None,
+            "confidence": None,
+            "existed": False,
+        }
+    return dict(row, existed=True)
+
+
+def _members(cur, user_hash: str, group_hash: str) -> list:
+    cur.execute(
+        "SELECT item_url_hash, group_hash, signal, confidence FROM item_duplicates "
+        "WHERE user_hash = %s AND group_hash = %s",
+        (user_hash, group_hash),
+    )
+    return [dict(row, existed=True) for row in cur.fetchall()]
+
+
+def _write(cur, user_hash: str, url_hash: str, group_hash, signal, confidence):
+    cur.execute(
+        "INSERT INTO item_duplicates "
+        "(user_hash, item_url_hash, group_hash, signal, confidence) "
+        "VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (user_hash, item_url_hash) DO UPDATE SET "
+        "group_hash = EXCLUDED.group_hash, signal = EXCLUDED.signal, "
+        "confidence = EXCLUDED.confidence, checked_at = NOW()",
+        (user_hash, url_hash, group_hash, signal, confidence),
+    )
+
+
+def merge_duplicates(user_hash: str, url_hash: str, other_hash: str) -> dict:
+    """Make two articles one, because you said they are.
+
+    Returns ``{"outcome", "group_hash", "undo"}``. ``outcome`` is ``merged``
+    or ``unchanged`` (already one group). ``undo`` is what ``undo_merge``
+    needs to put everything back: the earlier state of every row this changed,
+    and the verdict you had given on this pair before, if any.
+    """
+    with get_db_con() as cur:
+        previous_label = label_for(cur, user_hash, url_hash, other_hash)
+    record_label(user_hash, url_hash, other_hash, True)
+    undo = {"label": previous_label, "pair": [url_hash, other_hash], "rows": []}
+
+    with get_db_con() as cur:
+        mine = _row(cur, user_hash, url_hash)
+        theirs = _row(cur, user_hash, other_hash)
+
+        if mine["group_hash"] is not None and mine["group_hash"] == theirs["group_hash"]:
+            return {"outcome": "unchanged", "group_hash": mine["group_hash"], "undo": undo}
+
+        changed = []  # (before, group_hash, signal, confidence)
+        if mine["group_hash"] is None and theirs["group_hash"] is None:
+            ordered = sorted(
+                (
+                    (_published(cur, url_hash), url_hash, mine),
+                    (_published(cur, other_hash), other_hash, theirs),
+                ),
+                key=lambda entry: (entry[0] is None, entry[0], entry[1]),
+            )
+            group = ordered[0][1]
+            for _, _, before in ordered:
+                changed.append((before, group, SIGNAL_CONFIRMED, CONFIRMED_CONFIDENCE))
+        elif mine["group_hash"] is None or theirs["group_hash"] is None:
+            joiner, group = (
+                (mine, theirs["group_hash"])
+                if mine["group_hash"] is None
+                else (theirs, mine["group_hash"])
+            )
+            changed.append((joiner, group, SIGNAL_CONFIRMED, CONFIRMED_CONFIDENCE))
+        else:
+            mine_members = _members(cur, user_hash, mine["group_hash"])
+            their_members = _members(cur, user_hash, theirs["group_hash"])
+            # The larger group keeps its identity; ties go to the group of the
+            # article you picked, which is the one you said you saw first.
+            keep, fold = (
+                (their_members, mine_members)
+                if len(their_members) >= len(mine_members)
+                else (mine_members, their_members)
+            )
+            group = keep[0]["group_hash"]
+            for before in fold:
+                # the folded rows keep the signal that grouped them, except the
+                # pair you named, which is now grouped on your word
+                named = before["item_url_hash"] in (url_hash, other_hash)
+                changed.append(
+                    (
+                        before,
+                        group,
+                        SIGNAL_CONFIRMED if named else before["signal"],
+                        CONFIRMED_CONFIDENCE if named else before["confidence"],
+                    )
+                )
+
+        for before, group_hash, signal, confidence in changed:
+            _write(cur, user_hash, before["item_url_hash"], group_hash, signal, confidence)
+            undo["rows"].append(
+                {
+                    "item_url_hash": before["item_url_hash"],
+                    "group_hash": before["group_hash"],
+                    "signal": before["signal"],
+                    "confidence": before["confidence"],
+                    "existed": before["existed"],
+                }
+            )
+
+    for row in undo["rows"]:
+        inherit_votes_from_duplicates(user_hash, row["item_url_hash"])
+    return {"outcome": "merged", "group_hash": group, "undo": undo}
+
+
+def undo_merge(user_hash: str, undo: dict) -> int:
+    """Put back what ``merge_duplicates`` changed. Returns how many rows.
+
+    Only rows of this account are touched, whatever the payload says, so the
+    worst a forged payload can do is regroup the caller's own articles.
+    Votes inherited during the merge are left alone, for the reason
+    ``_split_out`` gives.
+    """
+    rows = undo.get("rows") or []
+    restored = 0
+    with get_db_con() as cur:
+        for row in rows:
+            url_hash = row.get("item_url_hash")
+            if not url_hash:
+                continue
+            if row.get("existed"):
+                cur.execute(
+                    "UPDATE item_duplicates SET group_hash = %s, signal = %s, "
+                    "confidence = %s, checked_at = NOW() "
+                    "WHERE user_hash = %s AND item_url_hash = %s",
+                    (
+                        row.get("group_hash"),
+                        row.get("signal"),
+                        row.get("confidence"),
+                        user_hash,
+                        url_hash,
+                    ),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM item_duplicates "
+                    "WHERE user_hash = %s AND item_url_hash = %s",
+                    (user_hash, url_hash),
+                )
+            restored += cur.rowcount
+
+    pair = undo.get("pair") or []
+    if len(pair) == 2:
+        if undo.get("label") is None:
+            forget_label(user_hash, pair[0], pair[1])
+        else:
+            record_label(user_hash, pair[0], pair[1], bool(undo["label"]))
+    return restored

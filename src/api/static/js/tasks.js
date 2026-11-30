@@ -60,6 +60,11 @@ const TASK_KIND_META = {
     label: 'Image embedding',
     help: 'Embedding preview pictures the recommender has not seen yet',
   },
+  image_fingerprint: {
+    label: 'Picture fingerprints',
+    help: 'Fingerprinting recent pictures so the same picture posted twice is '
+      + 'caught as a duplicate',
+  },
   neighbor_graph: {
     label: 'Similar articles',
     help: 'Linking each article to the ones most like it in the same feed, and '

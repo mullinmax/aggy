@@ -47,6 +47,18 @@ def record_label(user_hash: str, one: str, other: str, is_duplicate: bool) -> No
         )
 
 
+def forget_label(user_hash: str, one: str, other: str) -> None:
+    """Remove your verdict on a pair, as if you had never judged it. Used by
+    Undo, which should leave no training label behind."""
+    left, right = pair_key(one, other)
+    with get_db_con() as cur:
+        cur.execute(
+            "DELETE FROM duplicate_labels "
+            "WHERE user_hash = %s AND left_hash = %s AND right_hash = %s",
+            (user_hash, left, right),
+        )
+
+
 def label_for(cur, user_hash: str, one: str, other: str) -> Optional[bool]:
     """Your verdict on one pair, or None if you have not judged it."""
     left, right = pair_key(one, other)

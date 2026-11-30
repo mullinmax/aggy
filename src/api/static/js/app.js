@@ -145,6 +145,11 @@ function bindControls() {
   // Closing the explanation drops the stream behind it. The fields land one at
   // a time over several seconds, and there is nothing left to paint them into.
   $('explainModal').addEventListener('close', stopExplaining);
+  $('duplicatePickerModal').addEventListener('close', onDuplicatePickerClosed);
+  $('duplicatePickerAnyTime').addEventListener('change', (e) => {
+    if (duplicatePicker.item) openDuplicatePicker(duplicatePicker.item, { anyTime: e.target.checked });
+  });
+  $('readerModal').addEventListener('close', closeItemMenu);
 
   // infinite scroll: when the load-more button scrolls near the viewport,
   // click it automatically
@@ -1220,26 +1225,6 @@ function openLinkButton(url, cls = 'btn btn-ghost btn-xs btn-square text-base-co
   }, openInNewTabIcon());
 }
 
-// Bar-chart icon that opens the per-article "why recommended?" breakdown.
-function explainButton(item) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
-  svg.setAttribute('class', 'w-4 h-4');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('stroke-linecap', 'round');
-  path.setAttribute('stroke-linejoin', 'round');
-  path.setAttribute('d', 'M4 20V10M10 20V4M16 20v-7M20 20H3');
-  svg.appendChild(path);
-  return h('button', {
-    class: 'btn btn-ghost btn-xs btn-square text-base-content/60',
-    title: 'Why is this recommended?',
-    onclick: (e) => { e.stopPropagation(); openExplanationModal(item); },
-  }, svg);
-}
-
 // ---------- media ----------
 
 const isVideoFile = (url) => /\.(mp4|webm)(\?|$)/i.test(url || '');
@@ -1965,7 +1950,7 @@ function itemCard(item, { listMode = false, review = false } = {}) {
         h('h3', {
           class: `font-semibold leading-snug flex-1 min-w-0 ${review ? '' : 'line-clamp-2'}`,
         }, item.item_title || 'Untitled'),
-        listMode || review ? null : explainButton(item),
+        listMode || review ? null : itemMenuButton(item),
         openLinkButton(item.item_url, undefined, item.item_hash)),
       (review || !mediaBlock) && excerpt
         && h('p', {
@@ -2268,6 +2253,317 @@ function askDeleteUnreachable(item, btn) {
     box.classList.add('hidden');
     rescrapeItem(item, btn, true, true);
   };
+}
+
+// ---------- article menu ----------
+
+// One "⋯" button per article for the actions that are not voting or opening
+// it. Each gets a full-width row, which is easier to hit than another small
+// icon squeezed into the card's header, and the card stays uncluttered as
+// actions are added.
+//
+// The menu is drawn into the open dialog when the button is inside one (the
+// reader), because a dialog shown with showModal sits above everything else
+// on the page and would hide a menu drawn into the body.
+
+let itemMenuEl = null;
+
+function closeItemMenu() {
+  if (!itemMenuEl) return;
+  itemMenuEl.remove();
+  itemMenuEl = null;
+  document.removeEventListener('pointerdown', onItemMenuOutside, true);
+  document.removeEventListener('keydown', onItemMenuKey, true);
+  window.removeEventListener('scroll', closeItemMenu, true);
+  window.removeEventListener('resize', closeItemMenu);
+}
+
+function onItemMenuOutside(e) {
+  if (itemMenuEl && !itemMenuEl.contains(e.target)) closeItemMenu();
+}
+
+function onItemMenuKey(e) {
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeItemMenu(); }
+}
+
+function openItemMenu(anchor, entries) {
+  const wasOpenHere = itemMenuEl && itemMenuEl.dataset.anchorId === anchor.dataset.menuId;
+  closeItemMenu();
+  if (wasOpenHere) return; // a second tap on the same button closes it
+
+  const host = anchor.closest('dialog[open]') || document.body;
+  const menu = h('ul', {
+    class: 'menu bg-base-200 rounded-box shadow-xl border border-base-300 p-1 w-60 z-[100]',
+    style: 'position: fixed;',
+    role: 'menu',
+    onclick: (e) => e.stopPropagation(),
+  }, entries.filter(Boolean).map((entry) => h('li', { role: 'none' },
+    h('button', {
+      type: 'button', role: 'menuitem', class: 'py-3 flex items-start gap-3',
+      onclick: () => { closeItemMenu(); entry.action(); },
+    },
+      entry.icon ? h('span', { class: 'mt-0.5 text-base-content/70' }, entry.icon()) : null,
+      h('span', { class: 'flex flex-col items-start' },
+        h('span', { class: 'text-sm' }, entry.label),
+        entry.hint && h('span', { class: 'text-xs text-base-content/50' }, entry.hint))))));
+  menu.dataset.anchorId = anchor.dataset.menuId;
+  host.append(menu);
+
+  // below the button, right-aligned with it, flipped up when there is no room
+  const box = anchor.getBoundingClientRect();
+  const width = menu.offsetWidth;
+  const height = menu.offsetHeight;
+  const left = Math.max(8, Math.min(box.right - width, window.innerWidth - width - 8));
+  const below = box.bottom + 4;
+  const top = below + height > window.innerHeight - 8 ? Math.max(8, box.top - height - 4) : below;
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+
+  itemMenuEl = menu;
+  document.addEventListener('pointerdown', onItemMenuOutside, true);
+  document.addEventListener('keydown', onItemMenuKey, true);
+  window.addEventListener('scroll', closeItemMenu, true);
+  window.addEventListener('resize', closeItemMenu);
+  menu.querySelector('button')?.focus();
+}
+
+function moreIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('class', 'w-4 h-4');
+  [5, 12, 19].forEach((cx) => {
+    const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    dot.setAttribute('cx', String(cx));
+    dot.setAttribute('cy', '12');
+    dot.setAttribute('r', '1.8');
+    svg.appendChild(dot);
+  });
+  return svg;
+}
+
+function explainIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('class', 'w-4 h-4');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('d', 'M4 20V10M10 20V4M16 20v-7M20 20H3');
+  svg.appendChild(path);
+  return svg;
+}
+
+// What the "⋯" menu offers for an article. `explain` is off in the reader's
+// copy only when there is no feed to explain a ranking within.
+function itemMenuEntries(item, { explain = true } = {}) {
+  return [
+    {
+      label: 'Seen this before?',
+      hint: 'Mark it as a duplicate of another article',
+      icon: duplicateIcon,
+      action: () => openDuplicatePicker(item),
+    },
+    explain && {
+      label: 'Why this article?',
+      hint: 'How its score was worked out, and re-scraping',
+      icon: explainIcon,
+      action: () => openExplanationModal(item),
+    },
+  ];
+}
+
+let itemMenuSeq = 0;
+
+function itemMenuButton(item, { cls = 'btn btn-ghost btn-xs btn-square text-base-content/60', explain = true } = {}) {
+  const btn = h('button', {
+    type: 'button', class: cls, title: 'More actions', 'aria-haspopup': 'menu',
+    onclick: (e) => { e.stopPropagation(); openItemMenu(btn, itemMenuEntries(item, { explain })); },
+  }, moreIcon());
+  btn.dataset.menuId = String(++itemMenuSeq);
+  return btn;
+}
+
+// ---------- mark as duplicate ----------
+
+// "I have seen this before." Detection only collapses what it is sure of, so
+// some copies get through, and the person reading is the one who notices. The
+// picker answers with the few articles most likely to be the other copy, from
+// any feed and read or not, each with the reason it is listed, so finding it
+// is a glance rather than a search. One click merges; Undo puts it back.
+
+const duplicatePicker = {
+  item: null,
+  // Bumped on every open so a slow answer for the last article cannot paint
+  // over the one now on screen.
+  token: 0,
+  // Whether anything was merged while the picker was open, so closing it
+  // knows to reload the feed.
+  changed: false,
+};
+
+function duplicateIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('class', 'w-4 h-4');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  // arrows pointing in: two copies becoming one. Deliberately not the
+  // stacked squares the header uses for the review queue.
+  path.setAttribute('d', 'M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25');
+  svg.appendChild(path);
+  return svg;
+}
+
+const DUPLICATE_REASON_LABELS = {
+  same_picture: () => 'Same picture',
+  similar_picture: (v) => `Similar picture ${Math.round(v * 100)}%`,
+  similar_text: (v) => `Similar text ${Math.round(v * 100)}%`,
+  similar_title: (v) => `Similar title ${Math.round(v * 100)}%`,
+};
+
+function duplicateReasonChip(reason) {
+  const label = (DUPLICATE_REASON_LABELS[reason.kind] || (() => reason.kind))(reason.value);
+  const strong = reason.kind === 'same_picture';
+  return h('span', {
+    class: `badge badge-xs whitespace-nowrap ${strong ? 'badge-primary' : 'badge-ghost'}`,
+  }, label);
+}
+
+function duplicateThumb(url) {
+  return url
+    ? h('img', {
+        src: url, alt: '', loading: 'lazy',
+        class: 'w-20 h-14 object-cover rounded bg-base-300 shrink-0',
+        onerror: (e) => { e.target.replaceWith(h('div', { class: 'w-20 h-14 rounded bg-base-300 shrink-0' })); },
+      })
+    : h('div', { class: 'w-20 h-14 rounded bg-base-300 shrink-0' });
+}
+
+function duplicateCandidateRow(candidate) {
+  const meta = [
+    candidate.item_source_name,
+    candidate.item_feed_name && candidate.item_feed_name !== currentFeed?.feed_name
+      ? `in ${candidate.item_feed_name}` : null,
+    candidate.item_date_published ? timeAgo(candidate.item_date_published) : null,
+    candidate.item_is_read ? 'read' : null,
+    candidate.item_duplicate_count > 1 ? `${candidate.item_duplicate_count} copies already` : null,
+  ].filter(Boolean).join(' · ');
+  return h('button', {
+    type: 'button',
+    class: 'flex items-start gap-3 p-2 rounded-lg text-left hover:bg-base-200 focus:bg-base-200 w-full',
+    onclick: () => mergeDuplicate(candidate),
+  },
+    duplicateThumb(candidate.item_thumbnail_url),
+    h('div', { class: 'flex-1 min-w-0' },
+      h('p', { class: 'text-sm font-medium line-clamp-2' }, candidate.item_title || candidate.item_url),
+      meta && h('p', { class: 'text-xs text-base-content/50 truncate' }, meta),
+      h('div', { class: 'flex flex-wrap gap-1 mt-1' }, (candidate.reasons || []).map(duplicateReasonChip))));
+}
+
+function duplicatePickerSubject(item) {
+  const parsed = parseItemContent(item);
+  const thumb = item.item_image_url || parsed.imageUrl
+    || (item.item_media || []).map((m) => m.poster || (m.type !== 'video' ? m.url : null)).find(Boolean);
+  return h('div', { class: 'flex items-center gap-3 p-2 rounded-lg border border-base-300' },
+    duplicateThumb(thumb),
+    h('div', { class: 'min-w-0' },
+      h('p', { class: 'text-xs text-base-content/50' }, 'This article'),
+      h('p', { class: 'text-sm font-medium line-clamp-2' }, item.item_title || item.item_url)));
+}
+
+async function openDuplicatePicker(item, { anyTime = false } = {}) {
+  const token = ++duplicatePicker.token;
+  duplicatePicker.item = item;
+  duplicatePicker.anyTime = anyTime;
+  $('duplicatePickerAnyTime').checked = anyTime;
+  $('duplicatePickerAnyTime').disabled = false;
+  render($('duplicatePickerSubject'), duplicatePickerSubject(item));
+  render($('duplicatePickerList'), spinner());
+  $('duplicatePickerNone').textContent = 'None of these';
+  if (!$('duplicatePickerModal').open) showModal('duplicatePickerModal');
+  try {
+    const result = await sdk.itemDuplicateCandidates({
+      item_url_hash: item.item_hash, limit: 8, any_time: anyTime,
+    });
+    if (token !== duplicatePicker.token) return;
+    const candidates = result.candidates || [];
+    if (result.window_days) {
+      $('duplicatePickerAnyTimeLabel').textContent =
+        `Search further back than ${result.window_days} days`;
+    }
+    render($('duplicatePickerList'), candidates.length
+      ? candidates.map(duplicateCandidateRow)
+      : h('p', { class: 'text-sm text-base-content/60 p-2' }, anyTime
+          ? 'Nothing you have looks like this one, however far back. If the '
+            + 'copy you saw was in a feed you have since deleted, there is '
+            + 'nothing left to merge it with.'
+          : 'Nothing from around the same time looks like this one. If you saw '
+            + 'it longer ago, turn on "Search further back" above.'));
+  } catch (err) {
+    if (token !== duplicatePicker.token) return;
+    render($('duplicatePickerList'), h('p', { class: 'text-sm text-error p-2' }, err.message));
+  }
+}
+
+async function mergeDuplicate(candidate) {
+  const item = duplicatePicker.item;
+  const token = ++duplicatePicker.token;
+  render($('duplicatePickerList'), spinner());
+  try {
+    const result = await sdk.itemMarkDuplicate({
+      item_url_hash: item.item_hash, other_hash: candidate.item_hash,
+    });
+    if (token !== duplicatePicker.token) return;
+    duplicatePicker.changed = true;
+    $('duplicatePickerAnyTime').disabled = true;
+    const undoBtn = h('button', {
+      type: 'button', class: 'btn btn-sm btn-outline',
+      onclick: async () => {
+        undoBtn.disabled = true;
+        try {
+          await sdk.itemUndoDuplicate({ body: result.undo });
+          toast('Undone. They are separate articles again.');
+          closeModal('duplicatePickerModal');
+        } catch (err) {
+          undoBtn.disabled = false;
+          toast(err.message, 'alert-error');
+        }
+      },
+    }, 'Undo');
+    render($('duplicatePickerList'),
+      h('div', { class: 'flex flex-col items-center gap-3 p-4 text-center' },
+        h('p', { class: 'text-sm' }, result.outcome === 'merged'
+          ? 'Merged. Your feed now shows these as one article.'
+          : 'These two were already merged.'),
+        h('div', { class: 'flex items-center gap-3 text-left' },
+          duplicateThumb(candidate.item_thumbnail_url),
+          h('p', { class: 'text-xs text-base-content/60 line-clamp-2 max-w-xs' },
+            candidate.item_title || candidate.item_url)),
+        result.outcome === 'merged' ? undoBtn : null));
+    $('duplicatePickerNone').textContent = 'Done';
+  } catch (err) {
+    if (token !== duplicatePicker.token) return;
+    toast(err.message, 'alert-error');
+    openDuplicatePicker(item, { anyTime: duplicatePicker.anyTime });
+  }
+}
+
+function onDuplicatePickerClosed() {
+  duplicatePicker.token += 1;
+  if (!duplicatePicker.changed) return;
+  duplicatePicker.changed = false;
+  // The merged copy should leave the feed, and the one that stays should
+  // carry the duplicate badge, so redraw what is on screen.
+  if ($('readerModal').open) closeModal('readerModal');
+  if (currentFeed && !currentList) reloadItems();
 }
 
 // ---------- duplicate review ----------
@@ -2742,6 +3038,10 @@ function openReader(item) {
 
   $('readerOpenLink').href = item.item_url;
   $('readerOpenLink').onclick = () => { recordItemOpen(item.item_hash, 'link'); };
+  render($('readerMenu'), itemMenuButton(item, {
+    cls: 'btn btn-ghost btn-sm btn-circle text-base-content/60',
+    explain: Boolean(currentFeed && !currentList),
+  }));
 
   render($('readerMeta'),
     sourceBadge(item.item_source_name, item.item_source_color),

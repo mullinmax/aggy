@@ -86,6 +86,18 @@ KNOWN_CONFIG_VALUES = [
     "DUPLICATE_CANDIDATE_FLOOR",
     "DUPLICATE_MODEL_MIN_LABELS",
     "DUPLICATE_MODEL_DECISION",
+    # The picture signal: the same image posted twice (see dedup/fingerprint.py)
+    "DUPLICATE_IMAGE_MAX_DISTANCE",
+    "DUPLICATE_IMAGE_MIN_SIDE",
+    "DUPLICATE_IMAGE_MAX_SHARED",
+    # The pass that fingerprints recent articles' pictures for that signal.
+    "IMAGE_FINGERPRINT_INTERVAL_MINUTES",
+    "IMAGE_FINGERPRINT_BATCH_SIZE",
+    "IMAGE_FINGERPRINT_CONCURRENCY",
+    "IMAGE_FINGERPRINT_DAYS",
+    "IMAGE_FINGERPRINT_MAX_ATTEMPTS",
+    # How far back "mark as duplicate" looks for the article you saw before.
+    "DUPLICATE_PICKER_DAYS",
     # The similarity pass (src/api/neighbors): the nearest-neighbour graph over
     # each feed, which the embedding duplicate signal, the recommender and the
     # reader's related-articles rail are all read out of.
@@ -248,6 +260,30 @@ DEFAULT_CONFIG = {
     # uncollapsed duplicate is a much cheaper mistake than an article you
     # never get to see.
     "DUPLICATE_MODEL_DECISION": 0.65,
+    # How many of the 64 fingerprint bits two pictures may disagree on and
+    # still be the same picture. A re-encode or resize moves a few bits; two
+    # different pictures disagree on about 32. Kept well inside that gap.
+    "DUPLICATE_IMAGE_MAX_DISTANCE": 6,
+    # A picture smaller than this on its shorter side is an icon, an avatar or
+    # a site badge, not a post, and is never matched on.
+    "DUPLICATE_IMAGE_MIN_SIDE": 120,
+    # A picture more than this many of your other articles share is a site's
+    # stock banner or logo rather than one post seen twice, so it is not
+    # matched on. Counted across every article that has a fingerprint, not
+    # only those inside the window, because a logo repeats for months.
+    "DUPLICATE_IMAGE_MAX_SHARED": 6,
+    # The fingerprint pass. Only articles stored in the last
+    # IMAGE_FINGERPRINT_DAYS are fingerprinted: older ones are outside every
+    # duplicate window and outside what the duplicate picker offers.
+    "IMAGE_FINGERPRINT_INTERVAL_MINUTES": 10,
+    "IMAGE_FINGERPRINT_BATCH_SIZE": 300,
+    "IMAGE_FINGERPRINT_CONCURRENCY": 4,
+    "IMAGE_FINGERPRINT_DAYS": 30,
+    "IMAGE_FINGERPRINT_MAX_ATTEMPTS": 3,
+    # "Mark as duplicate" offers articles from this many days around the one
+    # you are looking at, from every feed, read or not: the copy you remember
+    # seeing is often one you already read and scrolled past.
+    "DUPLICATE_PICKER_DAYS": 30,
     # The similarity pass: place articles in the neighbour graph, then group
     # the duplicates that finds.
     "NEIGHBOR_GRAPH_INTERVAL_MINUTES": 10,

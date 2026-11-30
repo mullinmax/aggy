@@ -225,9 +225,19 @@ class AggySDK {
     return this._request("POST", "/import/parse", { body });
   }
 
+  /** The articles most likely to be another copy of this one */
+  async itemDuplicateCandidates({ item_url_hash, limit, any_time }) {
+    return this._request("GET", "/item/duplicate_candidates", { query: { item_url_hash, limit, any_time } });
+  }
+
   /** Get State */
   async itemGetState({ feed_hash, item_url_hash }) {
     return this._request("GET", "/item/get_state", { query: { feed_hash, item_url_hash } });
+  }
+
+  /** Merge two articles you say are the same */
+  async itemMarkDuplicate({ item_url_hash, other_hash }) {
+    return this._request("POST", "/item/mark_duplicate", { query: { item_url_hash, other_hash } });
   }
 
   /** Report how long an opened article has been on screen */
@@ -258,6 +268,11 @@ class AggySDK {
   /** A picture for a video item that loads right now */
   async itemThumbnail({ item_url_hash }) {
     return this._request("GET", "/item/thumbnail", { query: { item_url_hash } });
+  }
+
+  /** Undo a merge made with mark_duplicate */
+  async itemUndoDuplicate({ body }) {
+    return this._request("POST", "/item/undo_duplicate", { body });
   }
 
   /** Create a list */

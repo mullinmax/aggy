@@ -7,6 +7,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     HTTPException,
+    Query,
     Request,
     Response,
 )
@@ -15,6 +16,16 @@ from pydantic import confloat
 from typing import Optional
 
 from routers.auth import authenticate
+from config import config
+from dedup.picker import duplicate_candidates, holds_items
+from dedup.verdict import merge_duplicates, undo_merge
+from route_models.duplicate_picker import (
+    DuplicateCandidateResponse,
+    DuplicateCandidatesResponse,
+    DuplicateMergeResponse,
+    DuplicateUndo,
+    DuplicateUndoResponse,
+)
 from db.item import ItemLoose
 from db.item_open import SURFACES, record_open, record_seconds
 from db.item_state import ItemState
@@ -533,3 +544,94 @@ def _proxied_manifest(upstream, claims: dict, passthrough: dict) -> Response:
         media_type=upstream.headers.get("Content-Type")
         or "application/vnd.apple.mpegurl",
     )
+
+
+# ---------- mark as duplicate ----------
+#
+# Per account rather than per feed: the other copy of an article you remember
+# is as likely to be in another feed, or already read, as next to it.
+
+
+@item_router.get(
+    "/duplicate_candidates",
+    summary="The articles most likely to be another copy of this one",
+    response_model=DuplicateCandidatesResponse,
+)
+def get_duplicate_candidates(
+    item_url_hash: str,
+    limit: int = Query(8, ge=1, le=25),
+    any_time: bool = Query(
+        False,
+        description="Search every article you hold, not only those within "
+        "DUPLICATE_PICKER_DAYS of this one.",
+    ),
+    user: User = Depends(authenticate),
+) -> DuplicateCandidatesResponse:
+    """What "Mark as duplicate" offers: up to ``limit`` articles, best first,
+    each with the measurements that put it on the list (same picture, similar
+    text, similar title). Articles already merged with this one are left out.
+    """
+    candidates = duplicate_candidates(
+        user.name_hash, item_url_hash, limit=limit, any_time=any_time
+    )
+    if candidates is None:
+        raise HTTPException(status_code=404, detail="Article not found")
+    return DuplicateCandidatesResponse(
+        item_hash=item_url_hash,
+        window_days=None if any_time else config.get_int("DUPLICATE_PICKER_DAYS"),
+        candidates=[
+            DuplicateCandidateResponse(
+                item_hash=row["url_hash"],
+                item_url=row["url"],
+                item_title=row["title"],
+                item_thumbnail_url=row["thumbnail_url"],
+                item_date_published=row["date_published"],
+                item_source_name=row["source_name"],
+                item_feed_name=row["feed_name"],
+                item_is_read=bool(row["is_read"]),
+                item_duplicate_group=row["group_hash"],
+                item_duplicate_count=int(row["group_size"] or 0),
+                score=row["score"],
+                reasons=row["reasons"],
+            )
+            for row in candidates
+        ],
+    )
+
+
+@item_router.post(
+    "/mark_duplicate",
+    summary="Merge two articles you say are the same",
+    response_model=DuplicateMergeResponse,
+)
+def post_mark_duplicate(
+    item_url_hash: str,
+    other_hash: str,
+    user: User = Depends(authenticate),
+) -> DuplicateMergeResponse:
+    """Make two articles one, and remember the verdict as a training label
+    for the duplicate model. The response carries what Undo needs."""
+    if item_url_hash == other_hash:
+        raise HTTPException(
+            status_code=422, detail="An article cannot be a duplicate of itself."
+        )
+    if not holds_items(user.name_hash, [item_url_hash, other_hash]):
+        raise HTTPException(status_code=404, detail="Article not found")
+    return DuplicateMergeResponse(
+        **merge_duplicates(user.name_hash, item_url_hash, other_hash)
+    )
+
+
+@item_router.post(
+    "/undo_duplicate",
+    summary="Undo a merge made with mark_duplicate",
+    response_model=DuplicateUndoResponse,
+)
+def post_undo_duplicate(
+    undo: DuplicateUndo,
+    user: User = Depends(authenticate),
+) -> DuplicateUndoResponse:
+    hashes = [row.item_url_hash for row in undo.rows] + list(undo.pair)
+    if not holds_items(user.name_hash, hashes):
+        raise HTTPException(status_code=404, detail="Article not found")
+    return DuplicateUndoResponse(restored=undo_merge(user.name_hash, undo.model_dump()))

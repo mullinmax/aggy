@@ -19,6 +19,7 @@ from db.item import (
     save_image_embedding,
 )
 from db.source import Source
+from dedup.fingerprint_job import clear_fingerprint
 from db.task_run import (
     KIND_IMAGE_EMBED_BACKFILL,
     KIND_SOURCE_INGEST,
@@ -546,6 +547,10 @@ def _rescrape_item(
         # URL, and an item that had exhausted its retries would otherwise
         # stay out of the backfill queue forever
         reset_image_embed_attempts(item.url_hash)
+        # Same for the picture's fingerprint: it describes the old picture,
+        # and matching on it would collapse the article with reposts of a
+        # picture it no longer shows.
+        clear_fingerprint(item.url_hash)
         # Every stored image vector describes the old picture. Keeping one
         # would have the vote model go on scoring a picture the article no
         # longer shows (a deleted post's, say), so they go; the new picture,

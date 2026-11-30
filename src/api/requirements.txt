@@ -15,6 +15,7 @@ pytest
 pytest-cov
 python-multipart
 rapidfuzz
+pillow >= 13
 psycopg2-binary
 requests
 scikit-learn
