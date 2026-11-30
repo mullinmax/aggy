@@ -18,13 +18,14 @@ from typing import Optional
 from routers.auth import authenticate
 from config import config
 from dedup.picker import duplicate_candidates, holds_items
-from dedup.verdict import merge_duplicates, undo_merge
+from dedup.verdict import merge_many, undo_merge
 from route_models.duplicate_picker import (
     DuplicateCandidateResponse,
     DuplicateCandidatesResponse,
     DuplicateMergeResponse,
-    DuplicateUndo,
     DuplicateUndoResponse,
+    DuplicateUndoSteps,
+    MarkDuplicateRequest,
 )
 from db.item import ItemLoose
 from db.item_open import SURFACES, record_open, record_seconds
@@ -601,24 +602,27 @@ def get_duplicate_candidates(
 
 @item_router.post(
     "/mark_duplicate",
-    summary="Merge two articles you say are the same",
+    summary="Merge articles you say are copies of this one",
     response_model=DuplicateMergeResponse,
 )
 def post_mark_duplicate(
-    item_url_hash: str,
-    other_hash: str,
+    request: MarkDuplicateRequest,
     user: User = Depends(authenticate),
 ) -> DuplicateMergeResponse:
-    """Make two articles one, and remember the verdict as a training label
-    for the duplicate model. The response carries what Undo needs."""
-    if item_url_hash == other_hash:
+    """Make this article and every one you picked into one, and remember each
+    pick as a training label for the duplicate model. The response carries
+    what Undo needs to reverse all of it at once."""
+    others = list(dict.fromkeys(h for h in request.other_hashes if h))
+    if not others:
+        raise HTTPException(status_code=422, detail="Pick at least one article.")
+    if request.item_url_hash in others:
         raise HTTPException(
             status_code=422, detail="An article cannot be a duplicate of itself."
         )
-    if not holds_items(user.name_hash, [item_url_hash, other_hash]):
+    if not holds_items(user.name_hash, [request.item_url_hash] + others):
         raise HTTPException(status_code=404, detail="Article not found")
     return DuplicateMergeResponse(
-        **merge_duplicates(user.name_hash, item_url_hash, other_hash)
+        **merge_many(user.name_hash, request.item_url_hash, others)
     )
 
 
@@ -628,10 +632,17 @@ def post_mark_duplicate(
     response_model=DuplicateUndoResponse,
 )
 def post_undo_duplicate(
-    undo: DuplicateUndo,
+    undo: DuplicateUndoSteps,
     user: User = Depends(authenticate),
 ) -> DuplicateUndoResponse:
-    hashes = [row.item_url_hash for row in undo.rows] + list(undo.pair)
-    if not holds_items(user.name_hash, hashes):
+    hashes = [
+        h
+        for step in undo.steps
+        for h in [row.item_url_hash for row in step.rows] + list(step.pair)
+    ]
+    if not hashes or not holds_items(user.name_hash, hashes):
         raise HTTPException(status_code=404, detail="Article not found")
-    return DuplicateUndoResponse(restored=undo_merge(user.name_hash, undo.model_dump()))
+    restored = 0
+    for step in reversed(undo.steps):
+        restored += undo_merge(user.name_hash, step.model_dump())
+    return DuplicateUndoResponse(restored=restored)

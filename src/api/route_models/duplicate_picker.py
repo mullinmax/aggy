@@ -55,11 +55,26 @@ class DuplicateUndo(BaseModel):
     rows: List[DuplicateUndoRow]
 
 
+class DuplicateUndoSteps(BaseModel):
+    """Every merge one "Merge selected" made, in the order it made them.
+    Undo walks them backwards, so each step finds the state it recorded."""
+
+    steps: List[DuplicateUndo]
+
+
+class MarkDuplicateRequest(BaseModel):
+    item_url_hash: str
+    # One or more articles you picked as copies of this one.
+    other_hashes: List[str]
+
+
 class DuplicateMergeResponse(BaseRouteModel):
-    # merged, or unchanged when the two were already one group
+    # merged, or unchanged when every pick was already in this one's group
     outcome: str
     group_hash: Optional[str] = None
-    undo: DuplicateUndo
+    # How many of the picks were newly merged.
+    merged: int = 0
+    undo: DuplicateUndoSteps
 
 
 class DuplicateUndoResponse(BaseRouteModel):

@@ -146,6 +146,7 @@ function bindControls() {
   // a time over several seconds, and there is nothing left to paint them into.
   $('explainModal').addEventListener('close', stopExplaining);
   $('duplicatePickerModal').addEventListener('close', onDuplicatePickerClosed);
+  $('duplicatePickerMerge').onclick = mergeSelectedDuplicates;
   $('duplicatePickerAnyTime').addEventListener('change', (e) => {
     if (duplicatePicker.item) openDuplicatePicker(duplicatePicker.item, { anyTime: e.target.checked });
   });
@@ -2393,7 +2394,9 @@ function itemMenuButton(item, { cls = 'btn btn-ghost btn-xs btn-square text-base
 // some copies get through, and the person reading is the one who notices. The
 // picker answers with the few articles most likely to be the other copy, from
 // any feed and read or not, each with the reason it is listed, so finding it
-// is a glance rather than a search. One click merges; Undo puts it back.
+// is a glance rather than a search. Tick every copy that applies (one post
+// can turn up on several subreddits), merge them in one go, and Undo puts all
+// of it back.
 
 const duplicatePicker = {
   item: null,
@@ -2403,7 +2406,17 @@ const duplicatePicker = {
   // Whether anything was merged while the picker was open, so closing it
   // knows to reload the feed.
   changed: false,
+  // The ticked candidates, by hash. Kept across the "search further back"
+  // toggle, so picks from both lists can be merged together.
+  selected: new Map(),
 };
+
+function updateDuplicateMergeButton() {
+  const count = duplicatePicker.selected.size;
+  const btn = $('duplicatePickerMerge');
+  btn.disabled = count === 0;
+  btn.textContent = count > 1 ? `Merge ${count} selected` : 'Merge selected';
+}
 
 function duplicateIcon() {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -2456,11 +2469,21 @@ function duplicateCandidateRow(candidate) {
     candidate.item_is_read ? 'read' : null,
     candidate.item_duplicate_count > 1 ? `${candidate.item_duplicate_count} copies already` : null,
   ].filter(Boolean).join(' · ');
-  return h('button', {
-    type: 'button',
-    class: 'flex items-start gap-3 p-2 rounded-lg text-left hover:bg-base-200 focus:bg-base-200 w-full',
-    onclick: () => mergeDuplicate(candidate),
+  const box = h('input', {
+    type: 'checkbox', class: 'checkbox checkbox-sm checkbox-primary mt-4 shrink-0',
+    'aria-label': `Copy: ${candidate.item_title || candidate.item_url}`,
+  });
+  box.checked = duplicatePicker.selected.has(candidate.item_hash);
+  box.onchange = () => {
+    if (box.checked) duplicatePicker.selected.set(candidate.item_hash, candidate);
+    else duplicatePicker.selected.delete(candidate.item_hash);
+    updateDuplicateMergeButton();
+  };
+  // The whole row is the label, so a tap anywhere on it ticks the box.
+  return h('label', {
+    class: 'flex items-start gap-3 p-2 rounded-lg cursor-pointer hover:bg-base-200 has-[:checked]:bg-base-200 w-full',
   },
+    box,
     duplicateThumb(candidate.item_thumbnail_url),
     h('div', { class: 'flex-1 min-w-0' },
       h('p', { class: 'text-sm font-medium line-clamp-2' }, candidate.item_title || candidate.item_url),
@@ -2481,7 +2504,10 @@ function duplicatePickerSubject(item) {
 
 async function openDuplicatePicker(item, { anyTime = false } = {}) {
   const token = ++duplicatePicker.token;
+  if (duplicatePicker.item !== item) duplicatePicker.selected.clear();
   duplicatePicker.item = item;
+  $('duplicatePickerMerge').classList.remove('hidden');
+  updateDuplicateMergeButton();
   duplicatePicker.anyTime = anyTime;
   $('duplicatePickerAnyTime').checked = anyTime;
   $('duplicatePickerAnyTime').disabled = false;
@@ -2499,6 +2525,9 @@ async function openDuplicatePicker(item, { anyTime = false } = {}) {
       $('duplicatePickerAnyTimeLabel').textContent =
         `Search further back than ${result.window_days} days`;
     }
+    // nothing to tick and nothing ticked from the other list: no merge to offer
+    $('duplicatePickerMerge').classList.toggle(
+      'hidden', !candidates.length && !duplicatePicker.selected.size);
     render($('duplicatePickerList'), candidates.length
       ? candidates.map(duplicateCandidateRow)
       : h('p', { class: 'text-sm text-base-content/60 p-2' }, anyTime
@@ -2513,16 +2542,20 @@ async function openDuplicatePicker(item, { anyTime = false } = {}) {
   }
 }
 
-async function mergeDuplicate(candidate) {
+async function mergeSelectedDuplicates() {
   const item = duplicatePicker.item;
+  const picks = [...duplicatePicker.selected.values()];
+  if (!item || !picks.length) return;
   const token = ++duplicatePicker.token;
+  $('duplicatePickerMerge').classList.add('hidden');
   render($('duplicatePickerList'), spinner());
   try {
     const result = await sdk.itemMarkDuplicate({
-      item_url_hash: item.item_hash, other_hash: candidate.item_hash,
+      body: { item_url_hash: item.item_hash, other_hashes: picks.map((c) => c.item_hash) },
     });
     if (token !== duplicatePicker.token) return;
     duplicatePicker.changed = true;
+    duplicatePicker.selected.clear();
     $('duplicatePickerAnyTime').disabled = true;
     const undoBtn = h('button', {
       type: 'button', class: 'btn btn-sm btn-outline',
@@ -2538,15 +2571,19 @@ async function mergeDuplicate(candidate) {
         }
       },
     }, 'Undo');
+    // Not a count: a pick that was already in a group brings its whole
+    // group along, so "merged N" would undercount.
+    const message = result.outcome === 'merged'
+      ? 'Merged. Your feed now shows these as one article.'
+      : 'These were already merged.';
     render($('duplicatePickerList'),
       h('div', { class: 'flex flex-col items-center gap-3 p-4 text-center' },
-        h('p', { class: 'text-sm' }, result.outcome === 'merged'
-          ? 'Merged. Your feed now shows these as one article.'
-          : 'These two were already merged.'),
-        h('div', { class: 'flex items-center gap-3 text-left' },
-          duplicateThumb(candidate.item_thumbnail_url),
-          h('p', { class: 'text-xs text-base-content/60 line-clamp-2 max-w-xs' },
-            candidate.item_title || candidate.item_url)),
+        h('p', { class: 'text-sm' }, message),
+        h('div', { class: 'flex flex-col gap-2 text-left' }, picks.map((pick) =>
+          h('div', { class: 'flex items-center gap-3' },
+            duplicateThumb(pick.item_thumbnail_url),
+            h('p', { class: 'text-xs text-base-content/60 line-clamp-2 max-w-xs' },
+              pick.item_title || pick.item_url)))),
         result.outcome === 'merged' ? undoBtn : null));
     $('duplicatePickerNone').textContent = 'Done';
   } catch (err) {
@@ -2558,6 +2595,8 @@ async function mergeDuplicate(candidate) {
 
 function onDuplicatePickerClosed() {
   duplicatePicker.token += 1;
+  duplicatePicker.selected.clear();
+  duplicatePicker.item = null;
   if (!duplicatePicker.changed) return;
   duplicatePicker.changed = false;
   // The merged copy should leave the feed, and the one that stays should

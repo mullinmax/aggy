@@ -26,10 +26,13 @@ def _candidates(client, token, item, limit=8):
     return response.json()["candidates"]
 
 
-def _merge(client, token, item, other):
+def _merge(client, token, item, *others):
     args = build_api_request_args(
         path="/item/mark_duplicate",
-        params={"item_url_hash": item.url_hash, "other_hash": other.url_hash},
+        data={
+            "item_url_hash": item.url_hash,
+            "other_hashes": [o.url_hash for o in others],
+        },
         token=token,
     )
     return client.post(**args)
@@ -278,3 +281,66 @@ def test_any_time_reaches_past_the_window(client, token, existing_feed):
     body = client.get(**args).json()
     assert body["window_days"] is None
     assert [c["item_hash"] for c in body["candidates"]] == [old.url_hash]
+
+
+# ---------- several picks at once ----------
+
+
+def test_several_picks_become_one_group(client, token, existing_user, existing_feed):
+    a = _add_item(existing_feed, "https://a.example.com/1")
+    b = _add_item(existing_feed, "https://b.example.com/2")
+    c = _add_item(existing_feed, "https://c.example.com/3")
+
+    body = _merge(client, token, a, b, c).json()
+
+    assert body["outcome"] == "merged"
+    assert body["merged"] == 2
+    groups = {_group_of(existing_user, i.url_hash)["group_hash"] for i in (a, b, c)}
+    assert len(groups) == 1
+    assert label_count(existing_user.name_hash) == (2, 0)
+
+
+def test_several_picks_across_groups_all_fold_together(
+    client, token, existing_user, existing_feed
+):
+    one = [
+        _add_item(existing_feed, f"https://example.com/one?utm_source={i}")
+        for i in range(2)
+    ]
+    two = [
+        _add_item(existing_feed, f"https://example.com/two?utm_source={i}")
+        for i in range(2)
+    ]
+    neighbor_graph_job()
+    loose = _add_item(existing_feed, "https://loose.example.com/x")
+
+    _merge(client, token, loose, one[0], two[1])
+
+    groups = {_group_of(existing_user, i.url_hash)["group_hash"] for i in one + two + [loose]}
+    assert len(groups) == 1
+
+
+def test_one_undo_reverses_every_pick(client, token, existing_user, existing_feed):
+    one = [
+        _add_item(existing_feed, f"https://example.com/one?utm_source={i}")
+        for i in range(2)
+    ]
+    neighbor_graph_job()
+    before = _group_of(existing_user, one[0].url_hash)["group_hash"]
+    a = _add_item(existing_feed, "https://a.example.com/1")
+    b = _add_item(existing_feed, "https://b.example.com/2")
+
+    undo = _merge(client, token, a, b, one[1]).json()["undo"]
+    assert len(undo["steps"]) == 2
+    response = _undo(client, token, undo)
+
+    assert response.status_code == 200, response.text
+    assert _group_of(existing_user, a.url_hash) is None
+    assert _group_of(existing_user, b.url_hash) is None
+    assert all(_group_of(existing_user, i.url_hash)["group_hash"] == before for i in one)
+    assert label_count(existing_user.name_hash) == (0, 0)
+
+
+def test_picking_nothing_is_refused(client, token, existing_feed):
+    a = _add_item(existing_feed, "https://a.example.com/1")
+    assert _merge(client, token, a).status_code == 422
