@@ -1,22 +1,25 @@
 """Vote-prediction models.
 
 Each model learns from the user's past votes (-1..1) on items in a feed and
-predicts a (score, confidence) pair for unseen items. A whole zoo of
-methodologies is implemented — from a random-guessing baseline and a trivial
-global mean, through classic
-regressors (source averages, kNN, ridge, logistic, SVR) and tree ensembles
-(random forest, gradient boosting), up to shallow and deep neural nets — and
-`ranking.engine` cross-validates them all, keeps stats for each, and ranks the
-feed with whichever performs best at the current amount of training data.
+predicts a (score, confidence) pair for unseen items.
 
-The heavier learners are scikit-learn estimators wrapped behind a tiny
-`VoteModel` adapter, so they're the standard, well-optimized implementations
-rather than hand-rolled numpy. The neural nets are `MLPRegressor`s; "deep
-learning / more hidden layers" is literally a longer `hidden_layer_sizes`
-tuple, which is how the shallow `neural_net` and the multi-layer
-`deep_neural_net` differ. (torch was considered for the deep net, but the only
-proxy-reachable wheel drags in gigabytes of unused CUDA libraries, so we keep
-the image lean and let sklearn's MLP do the deep net on CPU.)
+The zoo is kept to what has earned its place. Replays of real votes in the
+order they were cast (`ranking.experiments`) compared some forty methods; the
+ones here are the ones that ranked upvotes first, plus two yardsticks:
+
+- `random` and `global_mean`, which every real model must beat;
+- `knn_embedding`, the nearest voted article, for a feed with a handful of votes;
+- `source_prior_knn`, what the user thinks of the source and the author,
+  corrected by the nearest voted articles;
+- `svr`, support-vector regression on the article, the strongest single model;
+- `svr_prior_blend`, the two above averaged, which ranks a feed once it has
+  the votes for it (see `LIVE_MODEL_LADDER`);
+- `random_forest`, kept for the stats screen and the experiments' strong blend.
+
+Ridge, logistic regression, the source average, gradient boosting and the
+neural nets were dropped after two rounds in which none of them beat the SVR
+on any feed with a taste to find; the experiments still have their own
+variants of the ideas worth another look.
 
 All models consume `ItemFeatures`: the article's text embedding, a separate
 image (thumbnail) embedding, scalar side information (source, author, post age,
@@ -29,16 +32,12 @@ presence flag carries the signal on its own.
 """
 
 import hashlib
-import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.neural_network import MLPRegressor
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
@@ -79,6 +78,11 @@ class ItemFeatures:
     neighbors: Tuple[Tuple[str, float], ...] = ()
     label: Optional[float] = None  # user's vote, when known
     label_date: Optional[datetime] = None
+    # Facts only the prediction experiments read so far (link domain, title,
+    # lengths, how many sources carried it, media kinds): see
+    # `ranking.experiments.rich`. Empty in the live path until one of them
+    # earns a place there.
+    context: dict = field(default_factory=dict)
 
     def age_days(self, now: Optional[datetime] = None) -> Optional[float]:
         """Age of the post, measured at vote time for labeled items (what the
@@ -276,36 +280,6 @@ class GlobalMeanModel(VoteModel):
     def predict(self, items):
         n = len(items)
         return np.full(n, self.mean), np.full(n, 0.1)
-
-
-class SourceMeanModel(VoteModel):
-    """Mean vote per source, falling back to the global mean."""
-
-    name = "source_mean"
-
-    def fit(self, items):
-        self.global_mean = float(np.mean([i.label for i in items])) if items else 0.0
-        by_source: dict = {}
-        for i in items:
-            by_source.setdefault(i.source, []).append(i.label)
-        self.source_means = {s: float(np.mean(v)) for s, v in by_source.items()}
-        self.source_counts = {s: len(v) for s, v in by_source.items()}
-
-    def predict(self, items):
-        scores, confs = [], []
-        for i in items:
-            if i.source in self.source_means:
-                n = self.source_counts[i.source]
-                # shrink toward the global mean when a source has few votes
-                w = n / (n + 3.0)
-                scores.append(
-                    w * self.source_means[i.source] + (1 - w) * self.global_mean
-                )
-                confs.append(min(0.2 + 0.1 * n, 0.8))
-            else:
-                scores.append(self.global_mean)
-                confs.append(0.1)
-        return np.asarray(scores), np.asarray(confs)
 
 
 class KNNEmbeddingModel(VoteModel):
@@ -510,19 +484,6 @@ class _SklearnModel(VoteModel):
         return scores, confs
 
 
-class RidgeModel(_SklearnModel):
-    """L2-regularized linear regression on [embedding | side features]."""
-
-    name = "ridge"
-    min_labels = 5
-
-    def __init__(self, alpha: float = 10.0):
-        self.alpha = alpha
-
-    def _build_estimator(self):
-        return Ridge(alpha=self.alpha)
-
-
 class SVRModel(_SklearnModel):
     """Support-vector regression with an RBF kernel: a non-linear model that
     stays well-behaved on modest data and captures smooth structure the linear
@@ -581,161 +542,77 @@ class RandomForestModel(_SklearnModel):
         )
 
 
-class GradientBoostModel(_SklearnModel):
-    """Histogram gradient boosting: additive shallow trees on the loss
-    gradient. Usually the strongest tree model once the feed is well-labeled.
-    Scale-invariant, so no scaler."""
+class SVRPriorBlendModel(VoteModel):
+    """The SVR and the source-and-author prior, each put on a common scale and
+    averaged.
 
-    name = "gradient_boost"
-    min_labels = 45
-    use_scaler = False
+    The two read different things: the SVR mostly the article's text, the
+    prior what the user makes of where it came from and who wrote it. In the
+    third replay of real votes their average ranked upvotes first, and did so
+    on every one of the four feeds with enough votes to tell, at the cost of
+    the two fits it is made of (well under a second).
 
-    def __init__(
-        self,
-        max_iter: int = 200,
-        learning_rate: float = 0.1,
-        max_leaf_nodes: int = 15,
-        seed: int = 0,
-    ):
-        self.max_iter = max_iter
-        self.learning_rate = learning_rate
-        self.max_leaf_nodes = max_leaf_nodes
-        self.seed = seed
+    The common scale is each member's spread on votes it did not see: the
+    training votes are split in folds and each member predicts the fold it
+    was not fitted on. Measuring the spread on the votes a member *was*
+    fitted on would flatter the nearest-neighbour correction, which finds
+    each training article as its own closest match, and quietly hand the SVR
+    most of the say. The final members are then fitted on every vote.
 
-    def _build_estimator(self):
-        return HistGradientBoostingRegressor(
-            max_iter=self.max_iter,
-            learning_rate=self.learning_rate,
-            max_leaf_nodes=self.max_leaf_nodes,
-            l2_regularization=1.0,
-            random_state=self.seed,
-        )
+    The blend is mapped back onto the SVR's vote scale, so the predicted score
+    the UI shows still reads as a vote."""
 
+    name = "svr_prior_blend"
+    min_labels = 12
+    folds = 4
 
-class _MLPModel(_SklearnModel):
-    """Shared plumbing for the neural-net models. `hidden` is the
-    `hidden_layer_sizes` tuple — one entry per hidden layer — so a deeper net
-    is just a longer tuple. Accepts a bare int for a single hidden layer."""
-
-    activation = "relu"
-    default_hidden: Sequence[int] = (64,)
-    default_epochs = 500
-    default_alpha = 1e-3
-    learning_rate = 0.01
-    use_scaler = True
-
-    def __init__(self, hidden=None, epochs=None, alpha=None, seed: int = 0):
-        chosen = self.default_hidden if hidden is None else hidden
-        self.hidden = (chosen,) if isinstance(chosen, int) else tuple(chosen)
-        self.epochs = epochs if epochs is not None else self.default_epochs
-        self.alpha = alpha if alpha is not None else self.default_alpha
-        self.seed = seed
-
-    def _build_estimator(self):
-        return MLPRegressor(
-            hidden_layer_sizes=tuple(self.hidden),
-            activation=self.activation,
-            solver="adam",
-            alpha=self.alpha,
-            learning_rate_init=self.learning_rate,
-            max_iter=self.epochs,
-            random_state=self.seed,
-        )
+    def _members(self):
+        return [SVRModel(), SourcePriorKNNModel()]
 
     def fit(self, items):
-        # Not fully converging on a small feed is expected and harmless (the
-        # cross-validated MAE decides whether the net competes at all), so we
-        # don't want ConvergenceWarning spamming the ranking job's logs.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=ConvergenceWarning)
-            super().fit(items)
-
-
-class MLPModel(_MLPModel):
-    """Shallow one-hidden-layer net. Eligible once there's enough data for it
-    to beat the simpler models honestly."""
-
-    name = "neural_net"
-    min_labels = 20
-    default_hidden = (64,)
-
-
-class DeepMLPModel(_MLPModel):
-    """A genuinely deep net: four ReLU hidden layers over the embedding plus
-    side features, with stronger weight decay. Needs a good number of votes
-    before it stops overfitting, so it only enters the contest once the feed is
-    well-labeled (also keeping it above the leave-one-out CV cutoff) — at which
-    point it can capture interactions the shallow net and the linear models
-    can't."""
-
-    name = "deep_neural_net"
-    min_labels = 50
-    default_hidden = (256, 128, 64, 32)
-    default_epochs = 800
-    default_alpha = 1e-2
-
-
-class LogisticVoteModel(VoteModel):
-    """Logistic regression on [embedding | side features]. Learns the
-    probability that an article is upvoted and maps it back to a [-1, 1]
-    score, so — unlike ridge — it saturates rather than extrapolating wildly
-    on far-out embeddings."""
-
-    name = "logistic"
-    min_labels = 8
-
-    def __init__(self, C: float = 1.0):
-        self.C = C
-
-    def _dim(self, items):
-        return _embedding_dim(items, "embedding")
-
-    def fit(self, items):
-        self.now = datetime.now(timezone.utc)
-        self.dim = self._dim(items)
-        self.image_dim = _embedding_dim(items, "image_embedding")
-        X = _design_matrix(items, self.dim, self.image_dim, self.now)
-        labels = np.asarray([i.label for i in items], dtype=float)
-        self.scaler = StandardScaler().fit(X)
-        Xs = self.scaler.transform(X)
-        y = (labels > 0).astype(int)  # "did the user react positively?"
-        # a single observed class can't train a classifier; fall back to a
-        # constant prediction of the mean vote in that (degenerate) case.
-        if len(np.unique(y)) < 2:
-            self.clf = None
-            self.constant = float(np.clip(np.mean(labels), -1.0, 1.0))
-            return
-        self.clf = LogisticRegression(C=self.C, max_iter=1000).fit(Xs, y)
+        items = list(items)
+        n = len(items)
+        out_of_fold = np.zeros((2, n))
+        order = np.arange(n)
+        for fold in range(self.folds):
+            held = order[fold :: self.folds]
+            if len(held) == 0:
+                continue
+            kept = np.setdiff1d(order, held)
+            for row, member in enumerate(self._members()):
+                member.fit([items[i] for i in kept])
+                out_of_fold[row, held] = member.predict([items[i] for i in held])[0]
+        self.means = out_of_fold.mean(axis=1)
+        spreads = out_of_fold.std(axis=1)
+        self.spreads = np.where(spreads > 1e-9, spreads, 1.0)
+        self.members = self._members()
+        for member in self.members:
+            member.fit(items)
 
     def predict(self, items):
-        X = _design_matrix(items, self.dim, self.image_dim, self.now)
-        if self.clf is None:
-            scores = np.full(len(items), self.constant)
-            return scores, np.full(len(items), 0.1)
-        p = self.clf.predict_proba(self.scaler.transform(X))[:, 1]
-        scores = np.clip(2.0 * p - 1.0, -1.0, 1.0)
-        confs = np.clip(0.1 + 0.8 * np.abs(scores), 0.0, 1.0)
-        return scores, confs
+        z = np.mean(
+            [
+                (member.predict(items)[0] - mean) / spread
+                for member, mean, spread in zip(self.members, self.means, self.spreads)
+            ],
+            axis=0,
+        )
+        scores = np.clip(self.means[0] + z * self.spreads[0], -1.0, 1.0)
+        return scores, np.clip(0.1 + 0.8 * np.abs(scores), 0.0, 1.0)
 
 
 def all_models() -> List[VoteModel]:
-    """The full model zoo, cheap-and-simple first. `evaluate_models` runs each
-    eligible one and the best MAE wins, so adding a model here just gives the
-    feed another candidate — it never hurts a well-labeled feed and quietly
-    sits out (null metrics) until it has enough votes to compete."""
+    """The model zoo, cheap-and-simple first. `evaluate_models` cross-validates
+    each eligible one for the stats screen; which one ranks the feed is the
+    fixed rule below, not that comparison."""
     return [
         RandomModel(),
         GlobalMeanModel(),
-        SourceMeanModel(),
         KNNEmbeddingModel(),
         SourcePriorKNNModel(),
-        RidgeModel(),
-        LogisticVoteModel(),
         SVRModel(),
+        SVRPriorBlendModel(),
         RandomForestModel(),
-        GradientBoostModel(),
-        MLPModel(),
-        DeepMLPModel(),
     ]
 
 
@@ -746,11 +623,12 @@ def all_models() -> List[VoteModel]:
 # real votes in the order they were cast (ranking/experiments) showed that rule
 # picking worse than several fixed choices: it lets a model learn from votes
 # cast after the one it predicts, and it rewards a low average error rather
-# than getting the upvotes to the top. The SVR ranked best there on every feed
-# with a taste to find, at a fraction of a second a fit, so it is simply used.
-# Below the votes it needs, the source-and-author prior takes over, and below
-# that the nearest voted article is all the evidence there is.
-LIVE_MODEL_LADDER = ("svr", "source_prior_knn", "knn_embedding")
+# than getting the upvotes to the top. The SVR ranked best there among single
+# models, and a third round found its average with the source-and-author prior
+# better still on every feed with a taste to find, so that blend is used once
+# there are the votes for the SVR. Below that, the prior alone takes over, and
+# below that the nearest voted article is all the evidence there is.
+LIVE_MODEL_LADDER = ("svr_prior_blend", "source_prior_knn", "knn_embedding")
 
 
 def live_model_name(n_labels: int) -> Optional[str]:
