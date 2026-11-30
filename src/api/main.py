@@ -51,6 +51,7 @@ from ingest.jobs import (
 from ranking.engine import feed_ranking_job
 from ranking.experiments.runner import experiment_job, requeue_interrupted
 from neighbors.graph import neighbor_graph_job
+from dedup.fingerprint_job import fingerprint_images_job
 from db.task_run import abandon_running_runs
 
 # Scheduler instance
@@ -173,6 +174,21 @@ async def app_lifespan(app: FastAPI):
         trigger="interval",
         seconds=60 * config.get_int("IMAGE_EMBED_BACKFILL_INTERVAL_MINUTES"),
         id="backfill_image_embeddings_job",
+        replace_existing=False,
+        next_run_time=datetime.now(),
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # Fingerprint recent articles' pictures, so the same picture posted to two
+    # places is caught as a duplicate even though the two files differ. Runs
+    # at start up so an existing install fingerprints its recent articles
+    # straight away; like the backfill above, its progress lives on the rows.
+    scheduler.add_job(
+        func=fingerprint_images_job,
+        trigger="interval",
+        seconds=60 * config.get_int("IMAGE_FINGERPRINT_INTERVAL_MINUTES"),
+        id="fingerprint_images_job",
         replace_existing=False,
         next_run_time=datetime.now(),
         max_instances=1,

@@ -34,6 +34,9 @@ KIND_SOURCE_RESCRAPE = "source_rescrape"
 KIND_DUPLICATE_DETECTION = "duplicate_detection"
 KIND_IMAGE_EMBED_BACKFILL = "image_embed_backfill"
 KIND_NEIGHBOR_GRAPH = "neighbor_graph"
+# Fingerprinting recent articles' pictures, for the "same picture posted
+# twice" duplicate signal (dedup/fingerprint_job.py).
+KIND_IMAGE_FINGERPRINT = "image_fingerprint"
 # A prediction experiment: a replay of vote history against every candidate
 # method (ranking/experiments). Asked for by hand, never scheduled.
 KIND_PREDICTION_EXPERIMENT = "prediction_experiment"
@@ -48,6 +51,7 @@ TASK_KINDS = (
     KIND_SOURCE_RESCRAPE,
     KIND_DUPLICATE_DETECTION,
     KIND_IMAGE_EMBED_BACKFILL,
+    KIND_IMAGE_FINGERPRINT,
     KIND_NEIGHBOR_GRAPH,
 )
 
@@ -55,7 +59,12 @@ TASK_KINDS = (
 # with a NULL user_hash and labelled as system-wide when shown, because
 # claiming them as the viewer's own work on a per-account page would be a lie.
 SYSTEM_KINDS = frozenset(
-    {KIND_DUPLICATE_DETECTION, KIND_IMAGE_EMBED_BACKFILL, KIND_NEIGHBOR_GRAPH}
+    {
+        KIND_DUPLICATE_DETECTION,
+        KIND_IMAGE_EMBED_BACKFILL,
+        KIND_IMAGE_FINGERPRINT,
+        KIND_NEIGHBOR_GRAPH,
+    }
 )
 
 STATUS_RUNNING = "running"

@@ -68,6 +68,13 @@ from .model import model_for, pair_features
 SIGNAL_CANONICAL_URL = "canonical_url"
 CANONICAL_URL_CONFIDENCE = 1.0
 SIGNAL_TEXT_EMBEDDING = "text_embedding"
+# The same picture, posted twice: two articles whose preview pictures have
+# fingerprints a few bits apart (see dedup/fingerprint.py). Its confidence is
+# the share of the 64 bits that agree, so an exact match is 1.0 and the
+# loosest match the threshold admits is visibly lower. Tried between the other
+# two: it needs no vectors and no walk, and it is close to certain once the
+# logo guards have passed, but it says nothing when an article has no picture.
+SIGNAL_IMAGE_HASH = "image_hash"
 
 
 @dataclass
@@ -401,6 +408,173 @@ def _embedding_match(cur, row: dict) -> Optional[DuplicateMatch]:
     return None
 
 
+# Articles of this account whose picture is within ``max_distance`` bits of a
+# given fingerprint. Distance is counted in SQL (XOR, then count the set bits)
+# so only the matches come back. Scoped through feed_items, which is what an
+# account holds; DISTINCT because one article can sit in several feeds.
+_SAME_PICTURE_SQL = """
+SELECT i.url_hash,
+       COALESCE(i.date_published, i.created_at) AS published,
+       bit_count((i.image_hash # %(hash)s)::bit(64)) AS distance
+FROM items i
+WHERE i.image_hash IS NOT NULL
+  AND i.url_hash <> %(url_hash)s
+  AND LEAST(i.image_width, i.image_height) >= %(min_side)s
+  AND bit_count((i.image_hash # %(hash)s)::bit(64)) <= %(max_distance)s
+  AND EXISTS (SELECT 1 FROM feed_items f
+              WHERE f.user_hash = %(user_hash)s AND f.item_url_hash = i.url_hash)
+"""
+
+
+def _picture(cur, url_hash: str) -> Optional[dict]:
+    cur.execute(
+        "SELECT image_hash, image_width, image_height FROM items WHERE url_hash = %s",
+        (url_hash,),
+    )
+    row = cur.fetchone()
+    if row is None or row["image_hash"] is None:
+        return None
+    return row
+
+
+def is_post_sized(picture: Optional[dict]) -> bool:
+    """Whether a picture is big enough to be a post rather than an icon."""
+    if picture is None:
+        return False
+    side = min(picture["image_width"] or 0, picture["image_height"] or 0)
+    return side >= config.get_int("DUPLICATE_IMAGE_MIN_SIDE")
+
+
+def same_picture_items(cur, user_hash: str, url_hash: str, picture: dict) -> list:
+    """This account's other articles showing the same picture, nearest first.
+
+    Not limited to the duplicate window: the logo guard needs to count every
+    article sharing the picture, however old.
+    """
+    cur.execute(
+        _SAME_PICTURE_SQL + " ORDER BY distance ASC, published ASC, i.url_hash",
+        {
+            "hash": picture["image_hash"],
+            "url_hash": url_hash,
+            "user_hash": user_hash,
+            "min_side": config.get_int("DUPLICATE_IMAGE_MIN_SIDE"),
+            "max_distance": config.get_int("DUPLICATE_IMAGE_MAX_DISTANCE"),
+        },
+    )
+    return list(cur.fetchall())
+
+
+def _picture_distance(cur, left_hash: str, right_hash: str) -> Optional[int]:
+    cur.execute(
+        "SELECT bit_count((l.image_hash # r.image_hash)::bit(64)) AS distance "
+        "FROM items l, items r WHERE l.url_hash = %s AND r.url_hash = %s "
+        "AND l.image_hash IS NOT NULL AND r.image_hash IS NOT NULL",
+        (left_hash, right_hash),
+    )
+    row = cur.fetchone()
+    return None if row is None else int(row["distance"])
+
+
+def _picture_confidence(distance: int) -> float:
+    return 1.0 - distance / 64.0
+
+
+def _image_match(cur, row: dict) -> Optional[DuplicateMatch]:
+    """The group this item joins because it shows the same picture as another
+    of this account's articles, if any.
+
+    Three guards stand between "same picture" and "same post", all aimed at
+    the picture a site puts on every article:
+
+      * the picture has to be post sized (``DUPLICATE_IMAGE_MIN_SIDE``), which
+        rules out icons, avatars and badges;
+      * it must not be shared by more than ``DUPLICATE_IMAGE_MAX_SHARED`` of
+        your other articles, which rules out a site's stock banner, however
+        large: a repost is seen a few times, a logo is seen on everything;
+      * a pair you said is not a duplicate is never grouped, as with every
+        other signal.
+
+    Then the same star rule as the text signal: joining an established group
+    means the representative itself shows the same picture.
+    """
+    user_hash = row["user_hash"]
+    url_hash = row["url_hash"]
+    picture = _picture(cur, url_hash)
+    if not is_post_sized(picture):
+        return None
+
+    matches = same_picture_items(cur, user_hash, url_hash, picture)
+    if not matches:
+        return None
+    if len(matches) > config.get_int("DUPLICATE_IMAGE_MAX_SHARED"):
+        return None
+
+    window_days = config.get_int("DUPLICATE_WINDOW_DAYS")
+    max_group = config.get_int("DUPLICATE_MAX_GROUP")
+    max_distance = config.get_int("DUPLICATE_IMAGE_MAX_DISTANCE")
+    infos = _candidate_info(cur, user_hash, [m["url_hash"] for m in matches])
+    representatives = {
+        info["group_hash"] for info in infos.values() if info["group_hash"]
+    }
+    infos.update(_candidate_info(cur, user_hash, representatives - set(infos)))
+    verdicts = labels_for(
+        cur, user_hash, [(url_hash, other) for other in infos if other != url_hash]
+    )
+
+    for match in matches:
+        candidate_hash = match["url_hash"]
+        info = infos.get(candidate_hash)
+        if info is None:
+            continue
+        if verdicts.get(pair_key(url_hash, candidate_hash)) is False:
+            continue
+
+        group_hash = info["group_hash"]
+        if group_hash is None:
+            if not _within_window(row["published"], info["published"], window_days):
+                continue
+            pair = sorted(
+                ((row["published"], url_hash), (info["published"], candidate_hash))
+            )
+            return DuplicateMatch(
+                user_hash=user_hash,
+                group_hash=pair[0][1],
+                signal=SIGNAL_IMAGE_HASH,
+                confidence=_picture_confidence(match["distance"]),
+                members=(pair[1][1],),
+            )
+
+        representative = infos.get(group_hash)
+        if representative is None or info["group_size"] >= max_group:
+            continue
+        if not _within_window(
+            row["published"], representative["published"], window_days
+        ):
+            continue
+        verdict = verdicts.get(pair_key(url_hash, group_hash))
+        if verdict is False:
+            continue
+        distance = (
+            match["distance"]
+            if group_hash == candidate_hash
+            else _picture_distance(cur, url_hash, group_hash)
+        )
+        if verdict is not True and (distance is None or distance > max_distance):
+            # The representative shows some other picture: this one matched a
+            # member that joined on its text. Same rule as the text signal,
+            # matching a member is not matching the group.
+            continue
+        return DuplicateMatch(
+            user_hash=user_hash,
+            group_hash=group_hash,
+            signal=SIGNAL_IMAGE_HASH,
+            confidence=_picture_confidence(distance or 0),
+            members=(url_hash,),
+        )
+
+    return None
+
+
 def find_duplicate_group(cur, row: dict) -> Optional[DuplicateMatch]:
     """The group this item belongs to for this account, or None if it is the
     only copy the account holds.
@@ -408,8 +582,9 @@ def find_duplicate_group(cur, row: dict) -> Optional[DuplicateMatch]:
     ``row`` needs ``user_hash``, ``url_hash``, ``canonical_url_hash`` and
     ``published``.
 
-    The canonical URL is tried first and the text embedding second, so a pair
-    that both signals would group is recorded under the certain one.
+    The canonical URL is tried first, the picture second and the text
+    embedding last, so a pair that several signals would group is recorded
+    under the most certain one.
 
     Every candidate query is scoped to ``user_hash``: an item another account
     holds is not a candidate, however identical it is.
@@ -430,7 +605,11 @@ def find_duplicate_group(cur, row: dict) -> Optional[DuplicateMatch]:
     if cur.fetchone():
         return None
 
-    return _canonical_match(cur, row) or _embedding_match(cur, row)
+    return (
+        _canonical_match(cur, row)
+        or _image_match(cur, row)
+        or _embedding_match(cur, row)
+    )
 
 
 def record_membership(cur, match: DuplicateMatch) -> None:
