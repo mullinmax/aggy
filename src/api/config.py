@@ -65,6 +65,9 @@ KNOWN_CONFIG_VALUES = [
     "REDDIT_BLOCK_THRESHOLD",
     "REDDIT_BLOCK_COOLDOWN_SECONDS",
     "REDDIT_MAX_BLOCK_COOLDOWN_SECONDS",
+    # Seconds between the YouTube lookups made for upvoted articles when
+    # suggesting sources (discovery.related).
+    "DISCOVERY_YOUTUBE_REQUEST_INTERVAL_SECONDS",
     # Per-site circuit breaker over all source ingests, and how long the
     # attempt history behind the reliability stats is kept.
     "HOST_FAILURE_THRESHOLD",
@@ -202,6 +205,7 @@ DEFAULT_CONFIG = {
     "REDDIT_BLOCK_THRESHOLD": 3,
     "REDDIT_BLOCK_COOLDOWN_SECONDS": 900.0,
     "REDDIT_MAX_BLOCK_COOLDOWN_SECONDS": 21600.0,
+    "DISCOVERY_YOUTUBE_REQUEST_INTERVAL_SECONDS": 5.0,
     # Sites fail all at once: when a feed endpoint breaks it breaks for every
     # source pointing at it, and with one source popped per run those dead
     # sources crowd the healthy ones out of the schedule. This many consecutive

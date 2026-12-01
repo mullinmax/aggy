@@ -222,7 +222,12 @@ LIMIT %s
 
 def save_mentions(url_hash: str, mentions: List[Mention]) -> None:
     with get_db_con() as cur:
-        cur.execute("DELETE FROM item_mentions WHERE item_url_hash = %s", (url_hash,))
+        # only what was read from the article itself: what a lookup found
+        # elsewhere (discovery.related) did not change with its text
+        cur.execute(
+            "DELETE FROM item_mentions WHERE item_url_hash = %s AND origin = 'link'",
+            (url_hash,),
+        )
         for kind, target, example_url in mentions:
             cur.execute(
                 "INSERT INTO item_mentions (item_url_hash, kind, target, example_url) "

@@ -219,3 +219,34 @@ def test_followed_source_is_suggested_with_its_feed(existing_user, client, token
     ))
     assert response.status_code == 200
     assert response.json()["source_url"] == "https://othersite.example.com/feed"
+
+
+def test_why_names_how_the_source_was_found():
+    from routers.suggestion import _why
+
+    def why(origins, ups=2):
+        return _why({"kind": "subreddit", "evidence": {"ups": ups, "origins": origins}})
+
+    assert why(["link"]) == "Linked from 2 articles you upvoted."
+    assert why(["reddit_discussion"]) == "2 articles you upvoted were also posted there."
+    assert why(["youtube_related"], ups=1) == "YouTube shows it next to 1 video you upvoted."
+    assert why(["video_link"]) == "Its videos appear in 2 articles you upvoted."
+    assert why(["link", "reddit_discussion"]) == "Connected to 2 articles you upvoted."
+    assert why(None) == "Linked from 2 articles you upvoted."
+
+
+def test_a_mention_that_resolves_to_a_followed_channel_is_not_suggested(two_feeds, existing_user, monkeypatch):
+    tech, _ = two_feeds
+    channel = "UC" + "c" * 22
+    _source(tech, "maker", f"https://www.youtube.com/feeds/videos.xml?channel_id={channel}")
+    # r/homelab "resolves" to that channel, the way a handle resolves to an id
+    monkeypatch.setattr(
+        suggest, "resolve",
+        lambda k, t, u: SourceOption(
+            strategy="rss", label="x", reason="x", confidence="high",
+            suggested_source_name=t,
+            feed_url=f"https://www.youtube.com/feeds/videos.xml?channel_id={channel}",
+        ),
+    )
+    suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=tech.name_hash)
+    assert _statuses(tech)["subreddit:r/homelab"] == suggest.STATUS_UNRESOLVABLE
