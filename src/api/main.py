@@ -50,6 +50,7 @@ from ingest.jobs import (
     prune_ingest_attempts_job,
 )
 from ranking.engine import feed_ranking_job
+from ranking.experiments.embeddings import backfill_experiment_embeddings_job
 from ranking.experiments.runner import experiment_job, requeue_interrupted
 from neighbors.graph import neighbor_graph_job
 from dedup.fingerprint_job import fingerprint_images_job
@@ -180,6 +181,20 @@ async def app_lifespan(app: FastAPI):
         id="backfill_image_embeddings_job",
         replace_existing=False,
         next_run_time=datetime.now(),
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # Embed voted articles with the candidate models the prediction
+    # experiments compare (round 4). Stored apart from the live vectors, so
+    # the recommender never reads them; a no-op once every vote is covered.
+    scheduler.add_job(
+        func=backfill_experiment_embeddings_job,
+        trigger="interval",
+        seconds=60 * config.get_int("EXPERIMENT_EMBED_INTERVAL_MINUTES"),
+        id="backfill_experiment_embeddings_job",
+        replace_existing=False,
+        next_run_time=datetime.now() + timedelta(minutes=5),
         max_instances=1,
         coalesce=True,
     )

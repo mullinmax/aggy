@@ -372,39 +372,12 @@ class ItemBase(AggyBaseModel):
         if model_name in self.embeddings and not force_refresh:
             return
 
-        ollama = get_ollama_connection()
-
         # get the embedding
         ollama_embedding_model = config.get("OLLAMA_EMBEDDING_MODEL")
         num_ctx = config.get_int("OLLAMA_EMBEDDING_NUM_CTX")
-        prompt = self.embedding_prompt(num_ctx)
-
-        # embedding_prompt caps the prompt by characters, which is only an
-        # estimate of its token count -- text that tokenizes densely (CJK,
-        # base64, long URLs) can still overflow the window and come back as a
-        # 500. Halve and retry rather than leave the item unembedded forever:
-        # a shortened embedding is a far better signal than none at all.
-        for attempt in range(self._EMBEDDING_SHRINK_ATTEMPTS + 1):
-            try:
-                embedding = ollama.embeddings(
-                    model=ollama_embedding_model,
-                    prompt=prompt,
-                    # num_batch must match num_ctx: an embedding prompt is
-                    # processed in one batch, so a small physical batch
-                    # (Ollama's 2048 default) rejects longer inputs even when
-                    # the context window is large.
-                    options={"num_ctx": num_ctx, "num_batch": num_ctx},
-                )["embedding"]
-                break
-            except Exception as e:
-                too_long = _is_context_length_error(e)
-                if not too_long or attempt == self._EMBEDDING_SHRINK_ATTEMPTS:
-                    raise
-                prompt = prompt[: len(prompt) // 2]
-                logging.warning(
-                    f"Embedding prompt for {self.url} exceeded the model's "
-                    f"context window; retrying with {len(prompt)} characters"
-                )
+        embedding = embed_text(
+            self.embedding_prompt(num_ctx), ollama_embedding_model, num_ctx, self.url
+        )
 
         # add the embedding to self
         self.embeddings[ollama_embedding_model] = embedding
@@ -545,6 +518,40 @@ class ItemBase(AggyBaseModel):
         if embedding:
             self.image_embeddings[model_name] = embedding
         return None
+
+
+def embed_text(prompt: str, model: str, num_ctx: int, label: str = "") -> List[float]:
+    """One Ollama embedding of ``prompt`` with ``model``.
+
+    The prompt is capped by characters before it gets here (see
+    ``ItemBase.embedding_prompt``), which is only an estimate of its token
+    count: text that tokenizes densely (CJK, base64, long URLs) can still
+    overflow the window and come back as a 500. Halve and retry rather than
+    leave the item unembedded forever: a shortened embedding is a far better
+    signal than none at all.
+    """
+    ollama = get_ollama_connection()
+    attempts = ItemBase._EMBEDDING_SHRINK_ATTEMPTS
+    for attempt in range(attempts + 1):
+        try:
+            return ollama.embeddings(
+                model=model,
+                prompt=prompt,
+                # num_batch must match num_ctx: an embedding prompt is
+                # processed in one batch, so a small physical batch (Ollama's
+                # 2048 default) rejects longer inputs even when the context
+                # window is large.
+                options={"num_ctx": num_ctx, "num_batch": num_ctx},
+            )["embedding"]
+        except Exception as e:
+            if not _is_context_length_error(e) or attempt == attempts:
+                raise
+            prompt = prompt[: len(prompt) // 2]
+            logging.warning(
+                f"Embedding prompt for {label or 'an item'} exceeded {model}'s "
+                f"context window; retrying with {len(prompt)} characters"
+            )
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------------------
@@ -706,8 +713,12 @@ def fetch_image_base64(image_url: str) -> str:
     raise ImageEmbedError(f"could not fetch image: {'; '.join(failures)}", statuses)
 
 
-def embed_image(image_url: str) -> List[float]:
+def embed_image(image_url: str, model: Optional[str] = None) -> List[float]:
     """Download a preview image and return its CLIP embedding vector.
+
+    ``model`` asks the service for one of its extra models instead of the one
+    it runs for the live recommender (see src/image_embed); the prediction
+    experiments use it to compare image models side by side.
 
     Raises :class:`ImageEmbedError` — with a message short enough to store on
     the item — when the picture can't be fetched from any candidate URL or the
@@ -721,7 +732,7 @@ def embed_image(image_url: str) -> List[float]:
     try:
         response = httpx.post(
             f"http://{host}:{port}/embed",
-            json={"image_base64": image_base64},
+            json={"image_base64": image_base64, **({"model": model} if model else {})},
             timeout=timeout,
         )
         response.raise_for_status()

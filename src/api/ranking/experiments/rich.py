@@ -68,15 +68,20 @@ def _log_len(value) -> float:
 class TargetEncoder:
     """Average vote per source, author and domain, learned from the fitted set.
 
-    A fitted article's own vote is left out of its own encoding (leave one
-    out). Without that, an article from a source with a single vote would be
-    handed its own label as a feature, and the model would learn to trust a
-    number that is never that good on an article it has not seen."""
+    A fitted article is encoded from the other folds of the fitted set only
+    (out of fold). Encoding it with its own vote included would hand it its
+    label. Leaving out just its own vote (leave one out, what round 3 did) is
+    worse than it sounds: within one source, an upvoted article then always
+    sees a lower average than a downvoted one, so the encoding points the
+    wrong way in training and a model that learns that (boosted trees did, at
+    0.51 AUC) is lost on articles it has not seen. Whole folds held out break
+    that link."""
 
     KEYS = ("source", "author", "domain")
 
-    def __init__(self, shrink: float = TARGET_SHRINK):
+    def __init__(self, shrink: float = TARGET_SHRINK, folds: int = 5):
         self.shrink = shrink
+        self.folds = folds
 
     @staticmethod
     def _key(item: ItemFeatures, key: str) -> str | None:
@@ -87,17 +92,27 @@ class TargetEncoder:
     def fit(self, items: Sequence[ItemFeatures]) -> "TargetEncoder":
         labels = _labels(items)
         self.mean = float(labels.mean()) if len(labels) else 0.0
+        # each fitted article's fold, and every key's totals per fold
+        self.fold_of = {item.url_hash: i % self.folds for i, item in enumerate(items)}
         self.sums: dict[str, dict[str, float]] = {}
         self.counts: dict[str, dict[str, int]] = {}
+        self.fold_sums: dict[str, dict[tuple, float]] = {}
+        self.fold_counts: dict[str, dict[tuple, int]] = {}
         for key in self.KEYS:
             sums: dict[str, float] = {}
             counts: dict[str, int] = {}
+            fold_sums: dict[tuple, float] = {}
+            fold_counts: dict[tuple, int] = {}
             for item, label in zip(items, labels):
                 value = self._key(item, key)
                 if value:
+                    fold = (value, self.fold_of[item.url_hash])
                     sums[value] = sums.get(value, 0.0) + (label - self.mean)
                     counts[value] = counts.get(value, 0) + 1
+                    fold_sums[fold] = fold_sums.get(fold, 0.0) + (label - self.mean)
+                    fold_counts[fold] = fold_counts.get(fold, 0) + 1
             self.sums[key], self.counts[key] = sums, counts
+            self.fold_sums[key], self.fold_counts[key] = fold_sums, fold_counts
         return self
 
     def transform(
@@ -105,7 +120,7 @@ class TargetEncoder:
     ) -> np.ndarray:
         """One row per article: for each key, the encoded average and the log
         of how many votes it rests on. `own_labels` is True for the fitted set,
-        whose own votes are then left out."""
+        whose articles are then encoded from the other folds only."""
         out = np.zeros((len(items), 2 * len(self.KEYS)))
         for row, item in enumerate(items):
             for col, key in enumerate(self.KEYS):
@@ -114,9 +129,10 @@ class TargetEncoder:
                     continue
                 total = self.sums[key][value]
                 count = self.counts[key][value]
-                if own_labels and item.label is not None:
-                    total -= float(item.label) - self.mean
-                    count -= 1
+                if own_labels and item.url_hash in self.fold_of:
+                    fold = (value, self.fold_of[item.url_hash])
+                    total -= self.fold_sums[key].get(fold, 0.0)
+                    count -= self.fold_counts[key].get(fold, 0)
                 out[row, 2 * col] = total / (count + self.shrink)
                 out[row, 2 * col + 1] = math.log1p(count)
         return out
@@ -350,10 +366,14 @@ class KeywordModel(ExperimentModel):
 
 
 def rich_models() -> list[ExperimentModel]:
-    """One SVR per new feature group, one with them all, the trees on them all,
-    and the keyword model."""
+    """The SVR with the learned source, author and domain averages, the SVR
+    and the trees with every new fact, and the keyword model.
+
+    Round 3 gave each other group (time, length, popularity, media) an SVR of
+    its own; none moved it by more than 0.005 AUC, so only `targets`, whose
+    encoding was flawed in that round, gets a second look on its own."""
     return [
-        *(RichSVRModel((group,), f"svr_plus_{group}") for group in GROUPS),
+        RichSVRModel(("targets",), "svr_plus_targets"),
         RichSVRModel(GROUPS, "svr_rich"),
         RichGradientBoostModel(),
         KeywordModel(),

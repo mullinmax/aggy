@@ -40,6 +40,9 @@ KIND_IMAGE_FINGERPRINT = "image_fingerprint"
 # A prediction experiment: a replay of vote history against every candidate
 # method (ranking/experiments). Asked for by hand, never scheduled.
 KIND_PREDICTION_EXPERIMENT = "prediction_experiment"
+# Embedding voted articles with candidate models, for the experiments to
+# compare against the live ones (ranking/experiments/embeddings.py).
+KIND_EXPERIMENT_EMBED = "experiment_embed"
 
 # Ordered for display: the ones an account owns first, then the system-wide
 # passes it only observes.
@@ -53,6 +56,7 @@ TASK_KINDS = (
     KIND_IMAGE_EMBED_BACKFILL,
     KIND_IMAGE_FINGERPRINT,
     KIND_NEIGHBOR_GRAPH,
+    KIND_EXPERIMENT_EMBED,
 )
 
 # Passes that work a global queue rather than one account's articles. Stored
@@ -64,6 +68,7 @@ SYSTEM_KINDS = frozenset(
         KIND_IMAGE_EMBED_BACKFILL,
         KIND_IMAGE_FINGERPRINT,
         KIND_NEIGHBOR_GRAPH,
+        KIND_EXPERIMENT_EMBED,
     }
 )
 

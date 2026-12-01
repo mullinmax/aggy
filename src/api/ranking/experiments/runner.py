@@ -36,7 +36,7 @@ from db.task_run import KIND_PREDICTION_EXPERIMENT, task_run
 from ranking import engine
 from ranking.models import ItemFeatures
 
-from . import diagnostics, replay, rich
+from . import diagnostics, embeddings, replay, rich
 from .llm_judge import LLMJudgeModel
 
 STATUS_QUEUED = "queued"
@@ -52,7 +52,7 @@ MODES = (MODE_QUICK, MODE_FULL)
 
 # Bumped when the shape of a stored result changes, so a result pasted out of
 # an old run can be told apart from a new one.
-RESULT_FORMAT = 3
+RESULT_FORMAT = 4
 
 # An account may have this many experiments waiting or running. They are
 # worked one at a time, so a longer queue is only a longer wait.
@@ -86,20 +86,29 @@ _NOTES = [
     "knn_embedding below), on exactly the same predictions. Ranges are 95% "
     "over resampled blocks.",
     "Format 3 dropped the old lowest-error picker (live_picker) and the "
-    "methods two rounds showed losing, so its scores compare with format 2 "
-    "method by method but not by vs_baseline.",
-    "blend_*: averages of several methods' standardised rankings. "
-    "stacked_blend weighs its members by how well each ranked the feed's "
-    "earlier blocks. shortlist_picker ranks with whichever of a few proven "
-    "methods did best on the feed's earlier blocks. picker_choices counts "
-    "what each rule chose.",
-    "svr_plus_<group> is the svr given one group of new facts (targets: "
-    "learned source, author and link-domain averages; time: publish hour and "
-    "weekday; length; popularity: sources carrying it and duplicate copies; "
-    "media: video, gif, gallery, link). svr_rich and gradient_boost_rich read "
-    "them all. text_keywords ranks by words in the title and excerpt.",
+    "methods two rounds showed losing. Format 4 drops what round 3 rated no "
+    "better: the per-feed picker, the weighted and top-3 blends, the random "
+    "forest, taste_profile, knn_tuned, svr_tuned and the svr_plus_ time, "
+    "length, popularity and media variants.",
+    "blend_svr_prior averages the svr's and source_prior_knn's standardised "
+    "rankings; blend_svr_prior_keywords adds text_keywords to the two. "
+    "picker_choices counts the models the live rule ranked with.",
+    "svr_plus_targets is the svr given learned source, author and link-domain "
+    "averages; from format 4 these are computed out of fold, which round 3 "
+    "did not do. svr_rich and gradient_boost_rich add publish hour and "
+    "weekday, lengths, sources carrying it, duplicate copies and media kinds. "
+    "text_keywords ranks by words in the title and excerpt.",
     "feeds[].features.signal_alone is how well each plain fact orders the "
     "feed's votes on its own, folded so 0.5 is no signal either way.",
+    "Round 4 compares embedding models. svr_without_pictures and "
+    "svr_without_text are the svr with one kind of vector taken away; "
+    "picture_only is an svr on the picture vector alone (articles without a "
+    "picture all score the same). blend_text_<model> and blend_image_<model> "
+    "are the live blend with a candidate model's vectors in place of the live "
+    "ones, and picture_only_<model> the picture-only svr on that model. A "
+    "candidate runs on a feed only once it covers 90% of the articles the "
+    "live model does: see feeds[].embedding_coverage. Similar-article "
+    "neighbours still come from the live text model.",
     "feeds[].diagnostics describes each feed's votes in counts and shares "
     "only. similar_votes.nearest_agrees against agreement_by_chance says "
     "whether similar articles get similar votes at all.",
@@ -306,19 +315,8 @@ def _diagnose(feed: Feed, labeled: List[ItemFeatures]) -> Optional[dict]:
 
 
 def _picker_choices(blocks) -> dict:
-    """How many blocks each rule ranked with each model, and the stacked
-    blend's average weight per member over the blocks it learned weights in."""
-    weights: dict[str, list[float]] = {}
-    for block in blocks:
-        for name, weight in (block.stack_weights or {}).items():
-            weights.setdefault(name, []).append(weight)
-    return {
-        "live_rule": dict(Counter(b.rule_choice or "none" for b in blocks)),
-        "shortlist_picker": dict(Counter(b.shortlist_choice or "none" for b in blocks)),
-        "stacked_blend_weights": {
-            name: round(float(sum(v) / len(v)), 3) for name, v in weights.items()
-        },
-    }
+    """How many blocks the live rule ranked with each model."""
+    return {"live_rule": dict(Counter(b.rule_choice or "none" for b in blocks))}
 
 
 def _feature_report(labeled: List[ItemFeatures]) -> Optional[dict]:
@@ -449,6 +447,19 @@ def _attach_context(feed: Feed, items: list[ItemFeatures]) -> None:
         }
 
 
+def _attach_vectors(items: list[ItemFeatures]) -> Dict[str, float]:
+    """Hand each article its candidate models' vectors (see `embeddings`), and
+    return how far each candidate covers the feed. Never fails a run."""
+    try:
+        vectors = embeddings.load_vectors([i.url_hash for i in items])
+        for item in items:
+            item.context["vectors"] = vectors.get(item.url_hash, {})
+        return embeddings.coverage(items)
+    except Exception as e:
+        logging.exception(f"Experiment candidate vectors failed: {e}")
+        return {}
+
+
 # ---------------------------------------------------------------------------
 # running one
 
@@ -503,7 +514,7 @@ class _Progress:
 
 
 def _feed_summary(
-    index: int, labeled, blocks, rows, diagnosis=None, features=None
+    index: int, labeled, blocks, rows, diagnosis=None, features=None, covered=None
 ) -> dict:
     labels = [float(i.label) for i in labeled]
     by_method = {r["method"]: r["auc"] for r in rows}
@@ -519,6 +530,7 @@ def _feed_summary(
         "picker_choices": _picker_choices(blocks),
         "diagnostics": diagnosis,
         "features": features,
+        "embedding_coverage": covered,
     }
     if not blocks:
         summary["skipped"] = "too few dated votes to replay"
@@ -559,14 +571,17 @@ def run_experiment(
 
     progress = _Progress(experiment_id, len(targets))
     all_blocks: List[replay.Block] = []
-    calibrated: Dict[str, bool] = {name: False for name in replay.COMBINED}
+    calibrated: Dict[str, bool] = {
+        name: False for name in (*replay.COMBINED, *embeddings.expected_names())
+    }
     feeds_out = []
 
     for index, feed in enumerate(targets):
         progress.feed_index = index
         labeled = labeled_by_feed[feed.name_hash]
         _attach_context(feed, labeled)
-        extra = []
+        covered = _attach_vectors(labeled)
+        extra = embeddings.embedding_models(covered)
         if use_llm:
             texts = _load_texts(feed, [i.url_hash for i in labeled])
             extra.append(LLMJudgeModel(texts))
@@ -594,6 +609,7 @@ def run_experiment(
                 replay.summarize(blocks, calibrated, n_boot=0),
                 _diagnose(feed, labeled),
                 _feature_report(labeled),
+                covered,
             )
         )
 

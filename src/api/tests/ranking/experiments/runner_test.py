@@ -79,7 +79,7 @@ def test_an_experiment_runs_from_the_queue_and_stores_its_result(
     assert result["mode"] == "quick" and result["scope"] == "all feeds"
     methods = {m["method"]: m for m in result["methods"]}
     assert methods["knn_embedding"]["auc"] > 0.9
-    assert "taste_profile" in methods and "live_rule" in methods
+    assert "svc_upvote" in methods and "live_rule" in methods
     assert "live_picker" not in methods
     assert result["feeds"][0]["feed"] == "Feed 1"
     assert result["feeds"][0]["labels"] == 24
@@ -104,20 +104,17 @@ def test_a_result_explains_its_feeds_and_counts_what_each_rule_picked(
     runner.experiment_job()
     result = runner.get_experiment(existing_user.name_hash, experiment_id)["result"]
 
-    assert result["format"] == 3
+    assert result["format"] == 4
     assert result["baseline"] == "live_rule"
     methods = {m["method"] for m in result["methods"]}
     assert {
         "live_rule",
         "svr_prior_blend",
         "blend_svr_prior",
-        "stacked_blend",
-        "shortlist_picker",
         "svr_rich",
     } <= methods
     blocks = result["blocks"]
     assert sum(result["picker_choices"]["live_rule"].values()) == blocks
-    assert sum(result["picker_choices"]["shortlist_picker"].values()) == blocks
 
     # the new facts reached the methods: every article has a title, a domain
     # and a body, and one source carried each of them
