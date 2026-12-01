@@ -182,8 +182,7 @@ def test_every_method_survives_a_replay_and_reports_a_score():
     rows = _summary(blocks, methods)
     expected = {m.name for m in methods if not getattr(m, "uses_opens", False)}
     assert expected <= set(rows)
-    # the strong blend needs the random forest, which a quick run leaves out
-    assert set(replay.COMBINED) - {replay.BLEND_STRONG} <= set(rows)
+    assert set(replay.COMBINED) <= set(rows)
     baselines = {"random", "global_mean", "oldest_first"}
     for name in expected - baselines:
         assert rows[name]["auc"] > 0.6, name
@@ -196,9 +195,9 @@ def test_methods_have_distinct_names():
 
 
 def test_uncalibrated_methods_report_no_error_on_the_vote_scale():
-    methods = [m for m in experiment_models() if m.name == "taste_profile"]
+    methods = [m for m in experiment_models() if m.name == "text_keywords"]
     blocks = replay.replay_feed(planted_feed(), methods, replay.ReplayConfig(**NO_REST))
-    row = _summary(blocks, methods)["taste_profile"]
+    row = _summary(blocks, methods)["text_keywords"]
     assert row["auc"] is not None
     assert row["mae"] is None and row["three_way_accuracy"] is None
 
@@ -349,8 +348,8 @@ def test_a_blend_needs_every_one_of_its_members():
     )
     rows = _summary(blocks, _live_trio())
     assert rows[replay.BLEND_SVR_PRIOR]["auc"] > 0.9
-    # no random forest was fitted, so there is no strong blend to report
-    assert replay.BLEND_STRONG not in rows
+    # no keyword model was fitted, so there is no keyword blend to report
+    assert replay.BLEND_SVR_PRIOR_KEYWORDS not in rows
 
 
 class _RecordsVoteTimes(ExperimentModel):

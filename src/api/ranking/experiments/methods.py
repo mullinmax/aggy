@@ -367,17 +367,16 @@ def experiment_models() -> List[VoteModel]:
     zoo is added by the replay harness, which also builds the methods that
     combine other methods (the live rule, the blends and the picker).
 
-    Kept from earlier rounds: what won on at least one feed (taste_profile,
-    knn_tuned, svr_tuned, svc_upvote), the age and side-feature yardsticks,
-    and the opens method still waiting on enough recorded opens. Round 3's
-    richer features and new model kinds come from `rich`."""
+    Kept: svc_upvote (level with the live blend, and the best top-5 hit rate
+    in round 3), the age and side-feature yardsticks, and the opens method
+    still waiting on enough recorded opens. taste_profile, knn_tuned and
+    svr_tuned won a feed or two in round 2 and lost overall in round 3, so
+    they are no longer run. Round 3's richer features and the keyword model
+    come from `rich`."""
     from .rich import rich_models
 
     return [
         OldestFirstModel(),
-        TasteProfileModel(),
-        TunedKNNModel(),
-        TunedSVRModel(),
         SideFeaturesModel(),
         SVCUpvoteModel(),
         *rich_models(),

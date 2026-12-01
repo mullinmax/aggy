@@ -47,6 +47,20 @@ def test_a_target_encoding_never_hands_an_article_its_own_vote():
     assert fresh[0, domain_col] > 0.0
 
 
+def test_a_fitted_encoding_does_not_point_against_its_own_vote():
+    """One domain, votes alternating. Leaving out only an article's own vote
+    gives every upvote a lower average than every downvote, a perfect
+    backwards signal for a model to learn. Out of fold, it is not there."""
+    items = [_item(i, 1.0 if i % 2 else -1.0, domain="one.example") for i in range(60)]
+    encoder = TargetEncoder().fit(items)
+    column = encoder.transform(items, own_labels=True)[
+        :, 2 * TargetEncoder.KEYS.index("domain")
+    ]
+    labels = np.asarray([i.label for i in items])
+    # leaving out only the own vote puts every upvote below every downvote
+    assert column[labels > 0].min() >= column[labels < 0].max() - 1e-9
+
+
 def test_the_domain_reaches_the_svr_when_everything_else_is_the_same():
     """Same text, same source: only the link's domain tells the liked from the
     disliked, which the live SVR cannot see and svr_plus_targets can."""
@@ -126,24 +140,14 @@ def _feed(n=200):
     return items
 
 
-def test_the_stacked_blend_learns_to_trust_the_member_that_knows(monkeypatch):
-    monkeypatch.setattr(replay, "STACK_MEMBERS", ("svr", "taste_profile"))
-    methods = [_Fixed("svr", oracle=True), _Fixed("taste_profile", oracle=False)]
-    blocks = replay.replay_feed(_feed(), methods, replay.ReplayConfig(**NO_REST))
-    learned = [b.stack_weights for b in blocks if b.stack_weights]
-    assert learned, "never had enough history to learn weights"
-    assert all(w["svr"] > 0.8 for w in learned)
-    # before there was history it weighed them equally
-    assert blocks[0].stack_weights is None
-
-
-def test_the_shortlist_picker_waits_for_history_then_picks_the_better(monkeypatch):
-    monkeypatch.setattr(replay, "SHORTLIST", ("svr", "taste_profile"))
-    methods = [_Fixed("taste_profile", oracle=True), _Fixed("svr", oracle=False)]
-    blocks = replay.replay_feed(_feed(), methods, replay.ReplayConfig(**NO_REST))
-    early = blocks[: replay.PICKER_MIN_BLOCKS]
-    assert all(b.shortlist_choice == b.rule_choice for b in early)
-    assert all(
-        b.shortlist_choice == "taste_profile"
-        for b in blocks[replay.PICKER_MIN_BLOCKS :]
-    )
+def test_the_keyword_blend_needs_all_three_members():
+    feed = _feed(n=120)
+    trio = [
+        _Fixed("svr", oracle=False),
+        _Fixed("source_prior_knn", oracle=False),
+        _Fixed("text_keywords", oracle=True),
+    ]
+    blocks = replay.replay_feed(feed, trio, replay.ReplayConfig(**NO_REST))
+    assert all(replay.BLEND_SVR_PRIOR_KEYWORDS in b.predictions for b in blocks)
+    blocks = replay.replay_feed(feed, trio[:2], replay.ReplayConfig(**NO_REST))
+    assert not any(replay.BLEND_SVR_PRIOR_KEYWORDS in b.predictions for b in blocks)

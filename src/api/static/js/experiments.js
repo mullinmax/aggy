@@ -26,6 +26,7 @@ const EXPERIMENT_METHOD_LABELS = {
   gradient_boost_rich: 'Boosted trees + every new fact',
   text_keywords: 'Keywords in title and excerpt',
   blend_svr_prior: 'Blend: SVR + source prior',
+  blend_svr_prior_keywords: 'Blend: SVR + source prior + keywords',
   blend_strong: 'Blend: SVR + source prior + forest',
   oldest_first: 'Oldest first (baseline)',
   svr_tuned: 'SVR, tuned',

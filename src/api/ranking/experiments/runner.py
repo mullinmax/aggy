@@ -52,7 +52,7 @@ MODES = (MODE_QUICK, MODE_FULL)
 
 # Bumped when the shape of a stored result changes, so a result pasted out of
 # an old run can be told apart from a new one.
-RESULT_FORMAT = 3
+RESULT_FORMAT = 4
 
 # An account may have this many experiments waiting or running. They are
 # worked one at a time, so a longer queue is only a longer wait.
@@ -86,18 +86,18 @@ _NOTES = [
     "knn_embedding below), on exactly the same predictions. Ranges are 95% "
     "over resampled blocks.",
     "Format 3 dropped the old lowest-error picker (live_picker) and the "
-    "methods two rounds showed losing, so its scores compare with format 2 "
-    "method by method but not by vs_baseline.",
-    "blend_*: averages of several methods' standardised rankings. "
-    "stacked_blend weighs its members by how well each ranked the feed's "
-    "earlier blocks. shortlist_picker ranks with whichever of a few proven "
-    "methods did best on the feed's earlier blocks. picker_choices counts "
-    "what each rule chose.",
-    "svr_plus_<group> is the svr given one group of new facts (targets: "
-    "learned source, author and link-domain averages; time: publish hour and "
-    "weekday; length; popularity: sources carrying it and duplicate copies; "
-    "media: video, gif, gallery, link). svr_rich and gradient_boost_rich read "
-    "them all. text_keywords ranks by words in the title and excerpt.",
+    "methods two rounds showed losing. Format 4 drops what round 3 rated no "
+    "better: the per-feed picker, the weighted and top-3 blends, the random "
+    "forest, taste_profile, knn_tuned, svr_tuned and the svr_plus_ time, "
+    "length, popularity and media variants.",
+    "blend_svr_prior averages the svr's and source_prior_knn's standardised "
+    "rankings; blend_svr_prior_keywords adds text_keywords to the two. "
+    "picker_choices counts the models the live rule ranked with.",
+    "svr_plus_targets is the svr given learned source, author and link-domain "
+    "averages; from format 4 these are computed out of fold, which round 3 "
+    "did not do. svr_rich and gradient_boost_rich add publish hour and "
+    "weekday, lengths, sources carrying it, duplicate copies and media kinds. "
+    "text_keywords ranks by words in the title and excerpt.",
     "feeds[].features.signal_alone is how well each plain fact orders the "
     "feed's votes on its own, folded so 0.5 is no signal either way.",
     "feeds[].diagnostics describes each feed's votes in counts and shares "
@@ -306,19 +306,8 @@ def _diagnose(feed: Feed, labeled: List[ItemFeatures]) -> Optional[dict]:
 
 
 def _picker_choices(blocks) -> dict:
-    """How many blocks each rule ranked with each model, and the stacked
-    blend's average weight per member over the blocks it learned weights in."""
-    weights: dict[str, list[float]] = {}
-    for block in blocks:
-        for name, weight in (block.stack_weights or {}).items():
-            weights.setdefault(name, []).append(weight)
-    return {
-        "live_rule": dict(Counter(b.rule_choice or "none" for b in blocks)),
-        "shortlist_picker": dict(Counter(b.shortlist_choice or "none" for b in blocks)),
-        "stacked_blend_weights": {
-            name: round(float(sum(v) / len(v)), 3) for name, v in weights.items()
-        },
-    }
+    """How many blocks the live rule ranked with each model."""
+    return {"live_rule": dict(Counter(b.rule_choice or "none" for b in blocks))}
 
 
 def _feature_report(labeled: List[ItemFeatures]) -> Optional[dict]:
