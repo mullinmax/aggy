@@ -58,7 +58,17 @@ const EXPERIMENT_METHOD_LABELS = {
   gradient_boost_upvote: 'Boosted trees on upvotes',
   opens_as_neutral_knn: 'Opens count as neutral',
   llm_judge: 'Language model judge',
+  svr_without_pictures: 'SVR, pictures taken away',
+  svr_without_text: 'SVR, text taken away',
+  picture_only: 'Picture alone (current model)',
 };
+
+// Round 4 names one method per candidate embedding model.
+const EXPERIMENT_MODEL_PREFIXES = [
+  ['blend_text_', 'Live blend, text model: '],
+  ['blend_image_', 'Live blend, picture model: '],
+  ['picture_only_', 'Picture alone: '],
+];
 
 // Results before format 3 were compared with the old picker and do not say
 // so; later ones name their baseline.
@@ -69,8 +79,11 @@ let experimentRows = [];
 let experimentExpanded = null; // id of the result being shown
 const experimentResults = new Map(); // id -> stored result
 
-const experimentMethodLabel = (name) =>
-  EXPERIMENT_METHOD_LABELS[name] || modelLabel(name);
+const experimentMethodLabel = (name) => {
+  if (EXPERIMENT_METHOD_LABELS[name]) return EXPERIMENT_METHOD_LABELS[name];
+  const prefix = EXPERIMENT_MODEL_PREFIXES.find(([p]) => name.startsWith(p));
+  return prefix ? prefix[1] + name.slice(prefix[0].length) : modelLabel(name);
+};
 
 const experimentIsOpen = (e) => e.status === 'queued' || e.status === 'running';
 

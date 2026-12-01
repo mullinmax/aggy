@@ -70,6 +70,14 @@ services:
   aggy-image-embed:
     image: ghcr.io/mullinmax/aggy/aggy-image-embed:latest
     restart: unless-stopped
+    environment:
+      # Newer picture models the prediction experiments may ask for, loaded
+      # one at a time and downloaded on first use into the volume below.
+      # Must include every model in EXPERIMENT_IMAGE_EMBEDDING_MODELS.
+      - IMAGE_EMBED_EXTRA_MODELS=${EXPERIMENT_IMAGE_EMBEDDING_MODELS-google/siglip2-base-patch16-224,openai/clip-vit-large-patch14,facebook/dinov2-base}
+      - IMAGE_EMBED_EXTRA_CACHE=/extra-models
+    volumes:
+      - "aggy-image-embed-extra:/extra-models"
 
   aggy-api:
     image: ghcr.io/mullinmax/aggy/aggy-api:latest
@@ -101,6 +109,10 @@ services:
       - IMAGE_EMBED_BACKFILL_BATCH_SIZE=${IMAGE_EMBED_BACKFILL_BATCH_SIZE:-500}
       - IMAGE_EMBED_BACKFILL_CONCURRENCY=${IMAGE_EMBED_BACKFILL_CONCURRENCY:-4}
       - IMAGE_EMBED_MAX_ATTEMPTS=${IMAGE_EMBED_MAX_ATTEMPTS:-6}
+      # Candidate models for the prediction experiments; set either to an
+      # empty value in .env to stop embedding with that kind.
+      - EXPERIMENT_TEXT_EMBEDDING_MODELS=${EXPERIMENT_TEXT_EMBEDDING_MODELS-qwen3-embedding:0.6b,embeddinggemma,mxbai-embed-large}
+      - EXPERIMENT_IMAGE_EMBEDDING_MODELS=${EXPERIMENT_IMAGE_EMBEDDING_MODELS-google/siglip2-base-patch16-224,openai/clip-vit-large-patch14,facebook/dinov2-base}
       - JWT_ALGORITHM=HS256
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env (generate with `openssl rand -hex 32`)}
       - SIGNUP_ENABLED=${SIGNUP_ENABLED:-true}
@@ -133,5 +145,6 @@ services:
 
 volumes:
   aggy-ollama-data:
+  aggy-image-embed-extra:
   aggy-db-data:
   aggy-pgadmin-data:

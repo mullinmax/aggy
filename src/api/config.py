@@ -36,6 +36,13 @@ KNOWN_CONFIG_VALUES = [
     "IMAGE_EMBED_RETRY_MINUTES",
     "IMAGE_EMBED_MAX_RETRY_MINUTES",
     "IMAGE_FETCH_USER_AGENT",
+    # Candidate embedding models the prediction experiments compare against
+    # the live ones (ranking/experiments/embeddings.py). Comma separated.
+    "EXPERIMENT_TEXT_EMBEDDING_MODELS",
+    "EXPERIMENT_IMAGE_EMBEDDING_MODELS",
+    "EXPERIMENT_EMBED_INTERVAL_MINUTES",
+    "EXPERIMENT_EMBED_BATCH_SIZE",
+    "EXPERIMENT_EMBED_MAX_ATTEMPTS",
     "OLLAMA_ANALYSIS_MODEL",
     "OLLAMA_ANALYSIS_NUM_CTX",
     "RSS_BRIDGE_HOST",
@@ -160,6 +167,22 @@ DEFAULT_CONFIG = {
     "IMAGE_EMBED_MAX_ATTEMPTS": 6,
     "IMAGE_EMBED_RETRY_MINUTES": 60,
     "IMAGE_EMBED_MAX_RETRY_MINUTES": 60 * 24 * 3,
+    # Candidate embedding models for the prediction experiments. Only articles
+    # someone has voted on are embedded with them, a batch per pass, and the
+    # vectors are stored apart from the live ones (experiment_embeddings), so
+    # the recommender is unaffected. Set either list to "" to stop that kind.
+    # Image candidates must also be listed in the image service's
+    # IMAGE_EMBED_EXTRA_MODELS, which is what lets it load them.
+    "EXPERIMENT_TEXT_EMBEDDING_MODELS": (
+        "qwen3-embedding:0.6b,embeddinggemma,mxbai-embed-large"
+    ),
+    "EXPERIMENT_IMAGE_EMBEDDING_MODELS": (
+        "google/siglip2-base-patch16-224,openai/clip-vit-large-patch14,"
+        "facebook/dinov2-base"
+    ),
+    "EXPERIMENT_EMBED_INTERVAL_MINUTES": 20,
+    "EXPERIMENT_EMBED_BATCH_SIZE": 300,
+    "EXPERIMENT_EMBED_MAX_ATTEMPTS": 3,
     # Preview images are downloaded with a browser user agent because image
     # CDNs (reddit's especially) answer non-browser agents with a 403 — the
     # image renders in the page but never reaches the embedding service.

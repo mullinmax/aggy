@@ -70,6 +70,11 @@ const TASK_KIND_META = {
     help: 'Linking each article to the ones most like it in the same feed, and '
       + 'grouping the ones that turn out to be the same story',
   },
+  experiment_embed: {
+    label: 'Candidate embeddings',
+    help: 'Embedding voted articles with the newer models the prediction '
+      + 'experiments compare against the live ones',
+  },
 };
 
 // The canonical display order, and the one kind the lane subtitle needs to name
