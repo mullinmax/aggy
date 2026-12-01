@@ -152,3 +152,47 @@
   25% { opacity: 1; transform: scale(1); }
   100% { opacity: 0; transform: scale(1); }
 }
+
+/* ---- Reader header ---- */
+
+/* The reader's header sticks to the top of the article and slides out of the
+   way while reading down, then back in on the first scroll up (the classes
+   are toggled by initReaderHeader). It is moved with a transform so it keeps
+   its place in the layout and the text under it never jumps. */
+.aggy-reader-header {
+  transition: transform 0.22s ease, box-shadow 0.22s ease;
+}
+.aggy-reader-header-raised {
+  box-shadow: 0 8px 16px -12px rgba(0, 0, 0, 0.6);
+}
+.aggy-reader-header-hidden {
+  transform: translateY(-100%);
+  box-shadow: none;
+}
+/* Tabbing into a button in a hidden header brings the header back, so focus
+   is never on something off screen. */
+.aggy-reader-header-hidden:has(:focus-visible) {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .aggy-reader-header { transition: none; }
+}
+
+/* The box is the first thing in the dialog that can take focus (it scrolls),
+   so opening the reader lands focus on it, which is what makes the arrow keys
+   and space scroll the article. It needs no ring to say so. */
+.aggy-reader-box:focus-visible {
+  outline: none;
+}
+
+/* On a phone the reader takes the whole screen: the article gets the full
+   width, and the header has a real top edge to slide behind. */
+@media (max-width: 639px) {
+  .aggy-reader-box {
+    width: 100%;
+    max-width: none;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+}
