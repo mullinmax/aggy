@@ -22,7 +22,9 @@ very little whichever way you answer it; a pair sitting on the line teaches it
 where the line is.
 
 A pair you have already judged is never offered again -- that verdict is
-already doing its work in ``dedup.detect``.
+already doing its work in ``dedup.detect``. Nor is a pair you skipped: it was
+too close to call, and offering it again would put it straight back at the
+top of the queue.
 """
 
 from typing import List
@@ -30,7 +32,7 @@ from typing import List
 from config import config
 from db.base import get_db_con
 
-from .labels import labels_for, pair_key
+from .labels import labels_for, pair_key, skips_for
 
 # One row per (member, representative) pair in a feed's groups. The
 # representative is the member whose item_url_hash is its own group_hash, so
@@ -124,7 +126,13 @@ def review_pairs(user_hash: str, feed_hash: str, limit: int = 20) -> List[dict]:
             )
 
         judged = labels_for(cur, user_hash, candidates.keys())
-        pending = [pair for key, pair in candidates.items() if key not in judged]
+        # A skipped pair is not judged, but you asked not to see it again.
+        skipped = skips_for(cur, user_hash, candidates.keys())
+        pending = [
+            pair
+            for key, pair in candidates.items()
+            if key not in judged and key not in skipped
+        ]
 
     # Closest to the decision point first: a pair the constant is sure about
     # teaches a model little whichever way it is answered.

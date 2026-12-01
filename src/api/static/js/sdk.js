@@ -140,6 +140,11 @@ class AggySDK {
     return this._request("GET", "/feed/duplicate_review", { query: { feed_name_hash, limit } });
   }
 
+  /** Skip a pair in the duplicate review without judging it */
+  async feedDuplicateSkip({ feed_name_hash, candidate_hash, anchor_hash }) {
+    return this._request("POST", "/feed/duplicate_skip", { query: { feed_name_hash, candidate_hash, anchor_hash } });
+  }
+
   /** Record whether two articles are the same story */
   async feedDuplicateVerdict({ feed_name_hash, candidate_hash, anchor_hash, is_duplicate }) {
     return this._request("POST", "/feed/duplicate_verdict", { query: { feed_name_hash, candidate_hash, anchor_hash, is_duplicate } });

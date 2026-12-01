@@ -143,3 +143,34 @@ def labeled_pairs(user_hash: str) -> List[dict]:
             (user_hash,),
         )
         return list(cur.fetchall())
+
+
+def record_skip(user_hash: str, one: str, other: str) -> None:
+    """Keep a pair out of the review queue without judging it.
+
+    Not a label: the model never trains on a skip and detection never acts on
+    one (see V34). Skipping again just moves ``skipped_at``.
+    """
+    left, right = pair_key(one, other)
+    with get_db_con() as cur:
+        cur.execute(
+            "INSERT INTO duplicate_skips (user_hash, left_hash, right_hash) "
+            "VALUES (%s, %s, %s) "
+            "ON CONFLICT (user_hash, left_hash, right_hash) DO UPDATE SET "
+            "skipped_at = NOW()",
+            (user_hash, left, right),
+        )
+
+
+def skips_for(cur, user_hash: str, pairs: Iterable[Tuple[str, str]]) -> set:
+    """Which of these pairs you skipped, as normalised pairs."""
+    keys = {pair_key(one, other) for one, other in pairs}
+    if not keys:
+        return set()
+    cur.execute(
+        "SELECT left_hash, right_hash FROM duplicate_skips "
+        "WHERE user_hash = %s AND (left_hash, right_hash) IN "
+        "(SELECT * FROM UNNEST(%s::text[], %s::text[]))",
+        (user_hash, [k[0] for k in keys], [k[1] for k in keys]),
+    )
+    return {(row["left_hash"], row["right_hash"]) for row in cur.fetchall()}

@@ -43,7 +43,7 @@ from route_models.ranking import (
 )
 from routers.auth import authenticate
 from config import config
-from dedup.labels import label_count
+from dedup.labels import label_count, record_skip
 from dedup.model import model_for
 from dedup.review import review_pairs
 from dedup.verdict import apply_verdict
@@ -631,6 +631,31 @@ def post_duplicate_verdict(
     return DuplicateVerdictResponse(
         outcome=outcome, model=_model_status(user.name_hash)
     )
+
+
+@feed_router.post(
+    "/duplicate_skip",
+    summary="Skip a pair in the duplicate review without judging it",
+    response_model=AcknowledgeResponse,
+)
+def post_duplicate_skip(
+    feed_name_hash: str,
+    candidate_hash: str,
+    anchor_hash: str,
+    user: User = Depends(authenticate),
+) -> AcknowledgeResponse:
+    """For a pair too close to call. It leaves the review queue for good, and
+    nothing else changes: no label is recorded, so the model does not learn
+    from it, and the grouping stays exactly as detection left it."""
+    feed = get_feed_by_name_hash(user.name_hash, feed_name_hash)
+    if candidate_hash == anchor_hash:
+        raise HTTPException(
+            status_code=422, detail="An article cannot be paired with itself."
+        )
+    if len(feed.items_by_hash([candidate_hash, anchor_hash])) != 2:
+        raise HTTPException(status_code=404, detail="Article not found")
+    record_skip(user.name_hash, candidate_hash, anchor_hash)
+    return AcknowledgeResponse()
 
 
 @feed_router.get(
