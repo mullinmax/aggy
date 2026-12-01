@@ -137,10 +137,6 @@ function bindControls() {
     destroyPlayersIn($('readerMedia'));
     render($('readerMedia'));
     render($('readerVotes'));
-    // and drop the related rail, bumping the token so a request still in
-    // flight cannot paint into the next article's reader
-    readerRelatedToken += 1;
-    render($('readerRelated'));
     updateGifPlayback();
   });
 
@@ -153,6 +149,7 @@ function bindControls() {
     if (duplicatePicker.item) openDuplicatePicker(duplicatePicker.item, { anyTime: e.target.checked });
   });
   $('readerModal').addEventListener('close', closeItemMenu);
+  initReaderHeader();
 
   // infinite scroll: when the load-more button scrolls near the viewport,
   // click it automatically
@@ -1067,10 +1064,8 @@ function duplicateBadge(item) {
 
 // ---------- related articles ----------
 
-// Which article the reader is currently loading related items for. Opening a
-// second article before the first request lands would otherwise paint the
-// wrong rail beside it.
-let readerRelatedToken = 0;
+// Bumped whenever the reader moves to another article, so a slow "open this
+// copy" lookup cannot swap the article out from under the one now on screen.
 let readerDuplicateOpenToken = 0;
 
 function duplicateMemberLinks(members, { showShownMarker = false } = {}) {
@@ -1085,9 +1080,9 @@ function duplicateMemberLinks(members, { showShownMarker = false } = {}) {
       }, m.item_title || m.item_url))));
 }
 
-// One entry in the reader's related rail: a thumbnail, the title, and how
-// alike the two articles are. Tapping it opens that article in the same
-// reader, which is why the endpoint returns whole items rather than summaries.
+// One entry in the related list: a thumbnail, the title, and how alike the
+// two articles are. Tapping it opens that article in the reader, which is why
+// the endpoint returns whole items rather than summaries.
 function relatedCard(related) {
   const thumb = related.item_image_url
     ? h('img', {
@@ -1101,8 +1096,8 @@ function relatedCard(related) {
   const pct = Math.round((related.item_similarity || 0) * 100);
   return h('button', {
     type: 'button',
-    class: 'w-full text-left flex gap-2 p-2 rounded-lg hover:bg-base-200 transition-colors',
-    onclick: () => openReader(related),
+    class: 'w-full text-left flex gap-2 p-2 rounded-lg hover:bg-base-300/60 transition-colors',
+    onclick: () => { closeItemMenu(); openReader(related); },
   },
     thumb,
     h('div', { class: 'min-w-0 flex-1' },
@@ -1112,53 +1107,41 @@ function relatedCard(related) {
         h('span', { class: 'text-[10px] text-base-content/40 shrink-0' }, `${pct}% alike`))));
 }
 
+// A copy of this article from another source. The row opens that copy in the
+// reader; the icon beside it goes straight to the original instead.
 function duplicateReaderCard(duplicate) {
-  return h('button', {
-    type: 'button',
-    class: 'w-full text-left flex items-start gap-2 p-2 rounded-lg hover:bg-base-200 transition-colors',
-    onclick: async () => {
-      const token = ++readerDuplicateOpenToken;
-      try {
-        const full = await sdk.feedItem({
-          feed_name_hash: currentFeed.feed_name_hash,
-          item_url_hash: duplicate.item_hash,
-        });
-        if (token !== readerDuplicateOpenToken) return;
-        openReader(full);
-      } catch (err) {
-        if (token === readerDuplicateOpenToken) toast(err.message, 'alert-error');
-      }
-    },
-  },
-  h('div', { class: 'min-w-0 flex-1' },
-    h('p', { class: 'text-xs font-medium line-clamp-2' }, duplicate.item_title || duplicate.item_url),
-    h('div', { class: 'flex items-center gap-1.5 mt-1 min-w-0' },
-      sourceBadge(duplicate.item_source_name),
-      h('span', { class: 'text-[10px] text-base-content/40 shrink-0' }, 'Same story'))),
-  openLinkButton(duplicate.item_url));
+  const open = async () => {
+    const token = ++readerDuplicateOpenToken;
+    try {
+      const full = await sdk.feedItem({
+        feed_name_hash: currentFeed.feed_name_hash,
+        item_url_hash: duplicate.item_hash,
+      });
+      if (token !== readerDuplicateOpenToken) return;
+      closeItemMenu();
+      openReader(full);
+    } catch (err) {
+      if (token === readerDuplicateOpenToken) toast(err.message, 'alert-error');
+    }
+  };
+  return h('div', { class: 'flex items-center gap-1 rounded-lg hover:bg-base-300/60 transition-colors' },
+    h('button', { type: 'button', class: 'flex-1 min-w-0 text-left p-2', onclick: open },
+      h('p', { class: 'text-xs font-medium line-clamp-2' }, duplicate.item_title || duplicate.item_url),
+      h('div', { class: 'flex items-center gap-1.5 mt-1 min-w-0' },
+        sourceBadge(duplicate.item_source_name),
+        h('span', { class: 'text-[10px] text-base-content/40 shrink-0' }, 'Same story'))),
+    openLinkButton(duplicate.item_url, 'btn btn-ghost btn-xs btn-square text-base-content/60 mr-1'));
 }
 
-function duplicateReaderSection(members) {
-  const count = members.length;
-  if (!count) return null;
-  return h('details', { class: 'rounded-lg border border-base-300 bg-base-100 overflow-hidden' },
-    h('summary', { class: 'cursor-pointer px-3 py-2 text-xs font-semibold text-base-content/60 uppercase tracking-wide' },
-      `${count} other source${count === 1 ? '' : 's'} carrying this story`),
-    h('div', { class: 'flex flex-col gap-1 p-1 border-t border-base-300' }, members.map(duplicateReaderCard)));
-}
+// What else in this feed is about the same thing as an article: its nearest
+// neighbours, and the copies of it that other sources carried. Kept for the
+// article last asked about, so the reader can fetch it on opening and the
+// menu shows it without a wait, and reopening the menu does not ask again.
+let relatedLookup = { key: null, promise: null };
 
-// Fill the reader's side rail with what else in this feed is about the same
-// thing. Quietly empty when there is nothing: an article ingested minutes ago
-// has not been linked into the similarity graph yet, and an empty heading over
-// an empty list would read as a fault rather than as "not yet".
-async function loadRelated(item) {
-  const host = $('readerRelated');
-  if (!host) return;
-  render(host);
-  // a list has no feed behind it, so nothing to be related within
-  if (!currentFeed || currentList) return;
-
-  const token = ++readerRelatedToken;
+function fetchRelated(item) {
+  const key = `${currentFeed.feed_name_hash}:${item.item_hash}`;
+  if (relatedLookup.key === key) return relatedLookup.promise;
   const relatedReq = sdk.feedRelatedItems({
     feed_name_hash: currentFeed.feed_name_hash,
     item_url_hash: item.item_hash,
@@ -1170,31 +1153,59 @@ async function loadRelated(item) {
       group_hash: item.item_duplicate_group,
     })
     : Promise.resolve({ members: [] });
+  const promise = Promise.allSettled([relatedReq, duplicateReq]).then(([related, duplicates]) => {
+    // the copies are a bonus beside the related list; only the list failing
+    // is worth reporting
+    if (related.status !== 'fulfilled') throw related.reason;
+    return {
+      related: related.value.related || [],
+      duplicates: duplicates.status === 'fulfilled'
+        ? (duplicates.value.members || []).filter((member) => !member.item_is_shown)
+        : [],
+    };
+  });
+  relatedLookup = { key, promise };
+  // a failure is not worth remembering: the next look asks again
+  promise.catch(() => { if (relatedLookup.promise === promise) relatedLookup = { key: null, promise: null }; });
+  return promise;
+}
+
+function relatedSectionHeading(text) {
+  return h('h3', { class: 'px-2 pt-2 pb-1 text-[11px] font-semibold text-base-content/50 uppercase tracking-wide' }, text);
+}
+
+// The "Related articles" page of the article menu. `settled` is called once
+// the list is in, so the menu can fit itself around its final height.
+async function fillRelatedPanel(host, item, settled) {
+  render(host, h('div', { class: 'flex justify-center py-8' },
+    h('span', { class: 'loading loading-spinner loading-sm text-base-content/40' })));
+  let found;
   try {
-    const [relatedResult, duplicateResult] = await Promise.allSettled([relatedReq, duplicateReq]);
-    if (token !== readerRelatedToken) return;
-    const related = relatedResult.status === 'fulfilled' ? (relatedResult.value.related || []) : [];
-    const duplicates = duplicateResult.status === 'fulfilled'
-      ? (duplicateResult.value.members || []).filter((member) => !member.item_is_shown)
-      : [];
-    if (!related.length && !duplicates.length) return;
-    const blocks = [];
-    const duplicateSection = duplicateReaderSection(duplicates);
-    if (duplicateSection) blocks.push(duplicateSection);
-    if (related.length) {
-      blocks.push(
-        h('div', {},
-          h('h3', { class: 'text-xs font-semibold text-base-content/50 uppercase tracking-wide mb-2 lg:mb-3 pt-3 border-t border-base-300' },
-            'Related in this feed'),
-          h('div', { class: 'flex flex-col gap-1' }, related.map(relatedCard))));
-    }
-    render(host, h('div', { class: 'lg:sticky lg:top-0 flex flex-col gap-3' }, blocks));
-  } catch {
-    // Promise.allSettled above means this is only for something stranger than a
-    // request failure. The rail is a bonus beside the article, never the point
-    // of opening it.
-    if (token === readerRelatedToken) render(host);
+    found = await fetchRelated(item);
+  } catch (err) {
+    render(host, h('p', { class: 'px-3 py-6 text-xs text-error text-center' }, err.message));
+    settled();
+    return;
   }
+  const { related, duplicates } = found;
+  if (!related.length && !duplicates.length) {
+    // An article ingested minutes ago has not been linked into the similarity
+    // graph yet, so say "not yet" rather than "none".
+    render(host, h('p', { class: 'px-3 py-6 text-xs text-base-content/50 text-center' },
+      'Nothing related in this feed yet.'));
+    settled();
+    return;
+  }
+  render(host,
+    duplicates.length ? [
+      relatedSectionHeading(`Same story from ${duplicates.length} other source${duplicates.length === 1 ? '' : 's'}`),
+      duplicates.map(duplicateReaderCard),
+    ] : null,
+    related.length ? [
+      relatedSectionHeading('Related in this feed'),
+      related.map(relatedCard),
+    ] : null);
+  settled();
 }
 
 // "Open in new tab" icon (matches the modal close button's size/style),
@@ -2266,69 +2277,153 @@ function askDeleteUnreachable(item, btn) {
 // icon squeezed into the card's header, and the card stays uncluttered as
 // actions are added.
 //
+// An entry either does something (`action`) or opens a second page inside the
+// same menu (`panel`), with a back arrow to the first. Related articles are
+// such a page: a list to pick from, not a thing to do.
+//
 // The menu is drawn into the open dialog when the button is inside one (the
 // reader), because a dialog shown with showModal sits above everything else
 // on the page and would hide a menu drawn into the body.
 
 let itemMenuEl = null;
+let itemMenuAnchor = null;
 
 function closeItemMenu() {
   if (!itemMenuEl) return;
   itemMenuEl.remove();
   itemMenuEl = null;
+  itemMenuAnchor = null;
   document.removeEventListener('pointerdown', onItemMenuOutside, true);
   document.removeEventListener('keydown', onItemMenuKey, true);
-  window.removeEventListener('scroll', closeItemMenu, true);
+  window.removeEventListener('scroll', onItemMenuScroll, true);
   window.removeEventListener('resize', closeItemMenu);
 }
 
 function onItemMenuOutside(e) {
-  if (itemMenuEl && !itemMenuEl.contains(e.target)) closeItemMenu();
+  if (!itemMenuEl || itemMenuEl.contains(e.target)) return;
+  // a tap on the menu's own button is that button's to handle: it closes the
+  // menu, where closing it here first would have the same tap open it again
+  if (itemMenuAnchor && itemMenuAnchor.contains(e.target)) return;
+  closeItemMenu();
 }
 
 function onItemMenuKey(e) {
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeItemMenu(); }
 }
 
-function openItemMenu(anchor, entries) {
-  const wasOpenHere = itemMenuEl && itemMenuEl.dataset.anchorId === anchor.dataset.menuId;
+// The page moving under the menu leaves it pointing at nothing, so it goes.
+// Scrolling a long list inside the menu is not that.
+function onItemMenuScroll(e) {
+  if (itemMenuEl && e.target instanceof Node && itemMenuEl.contains(e.target)) return;
   closeItemMenu();
-  if (wasOpenHere) return; // a second tap on the same button closes it
+}
 
-  const host = anchor.closest('dialog[open]') || document.body;
-  const menu = h('ul', {
-    class: 'menu bg-base-200 rounded-box shadow-xl border border-base-300 p-1 w-60 z-[100]',
-    style: 'position: fixed;',
-    role: 'menu',
-    onclick: (e) => e.stopPropagation(),
-  }, entries.filter(Boolean).map((entry) => h('li', { role: 'none' },
-    h('button', {
-      type: 'button', role: 'menuitem', class: 'py-3 flex items-start gap-3',
-      onclick: () => { closeItemMenu(); entry.action(); },
-    },
-      entry.icon ? h('span', { class: 'mt-0.5 text-base-content/70' }, entry.icon()) : null,
-      h('span', { class: 'flex flex-col items-start' },
-        h('span', { class: 'text-sm' }, entry.label),
-        entry.hint && h('span', { class: 'text-xs text-base-content/50' }, entry.hint))))));
-  menu.dataset.anchorId = anchor.dataset.menuId;
-  host.append(menu);
-
-  // below the button, right-aligned with it, flipped up when there is no room
-  const box = anchor.getBoundingClientRect();
+// Below the button, right-aligned with it, flipped above when there is more
+// room there. Never taller than the room it has: a long page scrolls inside.
+function placeItemMenu() {
+  if (!itemMenuEl || !itemMenuAnchor) return;
+  const menu = itemMenuEl;
+  menu.style.maxHeight = '';
+  const box = itemMenuAnchor.getBoundingClientRect();
   const width = menu.offsetWidth;
   const height = menu.offsetHeight;
   const left = Math.max(8, Math.min(box.right - width, window.innerWidth - width - 8));
-  const below = box.bottom + 4;
-  const top = below + height > window.innerHeight - 8 ? Math.max(8, box.top - height - 4) : below;
+  const roomBelow = window.innerHeight - 8 - (box.bottom + 4);
+  const roomAbove = box.top - 4 - 8;
+  const above = height > roomBelow && roomAbove > roomBelow;
+  const room = Math.max(120, above ? roomAbove : roomBelow);
+  menu.style.maxHeight = `${room}px`;
   menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
+  menu.style.top = `${above ? Math.max(8, box.top - 4 - Math.min(height, room)) : box.bottom + 4}px`;
+}
+
+function chevronIcon(direction) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('class', 'w-4 h-4');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('d', direction === 'left' ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7');
+  svg.appendChild(path);
+  return svg;
+}
+
+// The menu's first page: one row per entry.
+function showItemMenuEntries(entries) {
+  if (!itemMenuEl) return;
+  itemMenuEl.classList.replace('w-80', 'w-64');
+  render(itemMenuEl, h('ul', { class: 'menu p-1 w-full', role: 'menu' },
+    entries.map((entry) => h('li', { role: 'none' },
+      h('button', {
+        type: 'button', role: 'menuitem', class: 'py-3 flex items-start gap-3',
+        'aria-haspopup': entry.panel ? 'true' : null,
+        onclick: () => {
+          if (entry.panel) { showItemMenuPanel(entry, entries); return; }
+          closeItemMenu();
+          entry.action();
+        },
+      },
+        entry.icon ? h('span', { class: 'mt-0.5 text-base-content/70' }, entry.icon()) : null,
+        h('span', { class: 'flex flex-col items-start flex-1 min-w-0' },
+          h('span', { class: 'text-sm' }, entry.label),
+          entry.hint && h('span', { class: 'text-xs text-base-content/50' }, entry.hint)),
+        entry.panel ? h('span', { class: 'self-center text-base-content/40' }, chevronIcon('right')) : null)))));
+  placeItemMenu();
+  itemMenuEl.querySelector('button')?.focus();
+}
+
+// A second page: the entry's name with a way back, over whatever the entry
+// puts in the body. The body is the part that scrolls.
+function showItemMenuPanel(entry, entries) {
+  if (!itemMenuEl) return;
+  const menu = itemMenuEl;
+  menu.classList.replace('w-64', 'w-80');
+  const back = h('button', {
+    type: 'button', class: 'btn btn-ghost btn-sm btn-circle text-base-content/60',
+    title: 'Back', 'aria-label': 'Back',
+    onclick: () => showItemMenuEntries(entries),
+  }, chevronIcon('left'));
+  const body = h('div', { class: 'p-1 min-h-0 overflow-y-auto overscroll-contain' });
+  render(menu,
+    h('div', { class: 'flex items-center gap-1 p-1 border-b border-base-300 shrink-0' },
+      back, h('span', { class: 'text-sm font-semibold' }, entry.label)),
+    body);
+  placeItemMenu();
+  back.focus();
+  // only refit while this page is still the one showing
+  entry.panel(body, () => { if (itemMenuEl === menu && body.isConnected) placeItemMenu(); });
+}
+
+// `panel` names an entry (by its `id`) whose page to open straight away.
+function openItemMenu(anchor, entries, { panel = null } = {}) {
+  const wasOpenHere = itemMenuEl && itemMenuEl.dataset.anchorId === anchor.dataset.menuId;
+  closeItemMenu();
+  if (wasOpenHere && !panel) return; // a second tap on the same button closes it
+
+  entries = entries.filter(Boolean);
+  const host = anchor.closest('dialog[open]') || document.body;
+  const menu = h('div', {
+    class: 'bg-base-200 rounded-box shadow-xl border border-base-300 w-64 max-w-[calc(100vw-1rem)] z-[100] flex flex-col overflow-hidden',
+    style: 'position: fixed;',
+    onclick: (e) => e.stopPropagation(),
+  });
+  menu.dataset.anchorId = anchor.dataset.menuId;
+  host.append(menu);
 
   itemMenuEl = menu;
+  itemMenuAnchor = anchor;
   document.addEventListener('pointerdown', onItemMenuOutside, true);
   document.addEventListener('keydown', onItemMenuKey, true);
-  window.addEventListener('scroll', closeItemMenu, true);
+  window.addEventListener('scroll', onItemMenuScroll, true);
   window.addEventListener('resize', closeItemMenu);
-  menu.querySelector('button')?.focus();
+
+  const opened = panel && entries.find((entry) => entry.id === panel && entry.panel);
+  if (opened) showItemMenuPanel(opened, entries);
+  else showItemMenuEntries(entries);
 }
 
 function moreIcon() {
@@ -2361,17 +2456,41 @@ function explainIcon() {
   return svg;
 }
 
-// What the "⋯" menu offers for an article. `explain` is off in the reader's
-// copy only when there is no feed to explain a ranking within.
-function itemMenuEntries(item, { explain = true } = {}) {
+function relatedIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('class', 'w-4 h-4');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  // a stack of pages: this one, and the ones like it behind
+  path.setAttribute('d', 'M8 7V5.5A1.5 1.5 0 019.5 4h9A1.5 1.5 0 0120 5.5v9a1.5 1.5 0 01-1.5 1.5H17M5.5 8h9A1.5 1.5 0 0116 9.5v9a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 014 18.5v-9A1.5 1.5 0 015.5 8z');
+  svg.appendChild(path);
+  return svg;
+}
+
+// What the "⋯" menu offers for an article. Related articles and the ranking
+// explanation both need a feed to look within, so a list (`inFeed` off) gets
+// neither.
+function itemMenuEntries(item, { inFeed = Boolean(currentFeed && !currentList) } = {}) {
   return [
+    inFeed && {
+      id: 'related',
+      label: 'Related articles',
+      hint: 'More in this feed about the same thing',
+      icon: relatedIcon,
+      panel: (host, settled) => fillRelatedPanel(host, item, settled),
+    },
     {
       label: 'Seen this before?',
       hint: 'Mark it as a duplicate of another article',
       icon: duplicateIcon,
       action: () => openDuplicatePicker(item),
     },
-    explain && {
+    inFeed && {
       label: 'Why this article?',
       hint: 'How its score was worked out, and re-scraping',
       icon: explainIcon,
@@ -2382,10 +2501,10 @@ function itemMenuEntries(item, { explain = true } = {}) {
 
 let itemMenuSeq = 0;
 
-function itemMenuButton(item, { cls = 'btn btn-ghost btn-xs btn-square text-base-content/60', explain = true } = {}) {
+function itemMenuButton(item, { cls = 'btn btn-ghost btn-xs btn-square text-base-content/60' } = {}) {
   const btn = h('button', {
-    type: 'button', class: cls, title: 'More actions', 'aria-haspopup': 'menu',
-    onclick: (e) => { e.stopPropagation(); openItemMenu(btn, itemMenuEntries(item, { explain })); },
+    type: 'button', class: cls, title: 'More actions', 'aria-label': 'More actions', 'aria-haspopup': 'menu',
+    onclick: (e) => { e.stopPropagation(); openItemMenu(btn, itemMenuEntries(item)); },
   }, moreIcon());
   btn.dataset.menuId = String(++itemMenuSeq);
   return btn;
@@ -3080,16 +3199,29 @@ function openReader(item) {
 
   $('readerOpenLink').href = item.item_url;
   $('readerOpenLink').onclick = () => { recordItemOpen(item.item_hash, 'link'); };
-  render($('readerMenu'), itemMenuButton(item, {
-    cls: 'btn btn-ghost btn-sm btn-circle text-base-content/60',
-    explain: Boolean(currentFeed && !currentList),
-  }));
+  const menuButton = itemMenuButton(item, { cls: 'btn btn-ghost btn-sm btn-circle text-base-content/60' });
+  render($('readerMenu'), menuButton);
 
+  // Where it came from and who posted it sit in the header with the actions,
+  // so they are there on the first scroll up from anywhere in the article.
+  const inFeed = Boolean(currentFeed && !currentList);
+  const copies = inFeed && item.item_duplicate_group ? (item.item_duplicate_count || 0) : 0;
   render($('readerMeta'),
     sourceBadge(item.item_source_name, item.item_source_color),
-    item.item_author && h('span', {}, `by ${item.item_author}`),
-    item.item_date_published && h('span', {}, timeAgo(item.item_date_published)),
-    item.item_domain && h('span', { class: 'ml-auto' }, item.item_domain));
+    item.item_author && h('span', { class: 'truncate max-w-[12rem]', title: item.item_author }, `by ${item.item_author}`),
+    item.item_date_published && h('time', {
+      class: 'shrink-0', datetime: item.item_date_published,
+      title: new Date(item.item_date_published).toLocaleString(),
+    }, timeAgo(item.item_date_published)),
+    item.item_domain && h('span', { class: 'truncate max-w-[12rem]' }, item.item_domain),
+    // the other sources carrying this story are listed with the related
+    // articles; this is the shortcut to that page of the menu
+    copies > 0 && h('button', {
+      type: 'button',
+      class: 'badge badge-ghost badge-xs text-base-content/50 hover:text-base-content',
+      title: 'The same article from other sources',
+      onclick: () => openItemMenu(menuButton, itemMenuEntries(item), { panel: 'related' }),
+    }, `also in ${copies} other source${copies === 1 ? '' : 's'}`));
 
   // YouTube links embed the actual player; ingested media (gifs, videos,
   // galleries) takes the hero slot. Otherwise non-reddit articles keep
@@ -3137,8 +3269,14 @@ function openReader(item) {
       voteRow(item, { size: 'btn-md', padding: 'px-5' })]
     : []);
 
-  showModal('readerModal');
-  loadRelated(item);
+  // Moving from one article to another inside the open reader (a related
+  // one, another copy) starts the new one from its top, header showing.
+  closeItemMenu();
+  resetReaderHeader();
+  if (!$('readerModal').open) showModal('readerModal');
+  $('readerScroll').scrollTop = 0;
+  // ask now, so the related list is there by the time the menu is opened
+  if (inFeed) fetchRelated(item).catch(() => {});
 
   if (currentFeed) {
     sdk.itemSetState({
@@ -3148,6 +3286,30 @@ function openReader(item) {
     }).catch(() => {});
   }
   startReaderOpen(item);
+}
+
+// The reader's header gets out of the way while reading down and comes back
+// on the first scroll up, however small, from anywhere in the article. It is
+// always there at the top, where there is nothing yet to make room for.
+function resetReaderHeader() {
+  $('readerHeader').classList.remove('aggy-reader-header-hidden', 'aggy-reader-header-raised');
+}
+
+function initReaderHeader() {
+  const scroller = $('readerScroll');
+  const header = $('readerHeader');
+  let last = 0;
+  scroller.addEventListener('scroll', () => {
+    // clamped to the real range: the rubber-band bounce past either end on a
+    // phone would otherwise read as a scroll the other way
+    const max = scroller.scrollHeight - scroller.clientHeight;
+    const y = Math.min(Math.max(scroller.scrollTop, 0), Math.max(max, 0));
+    const delta = y - last;
+    if (!delta) return;
+    last = y;
+    header.classList.toggle('aggy-reader-header-raised', y > 0);
+    header.classList.toggle('aggy-reader-header-hidden', delta > 0 && y > header.offsetHeight);
+  }, { passive: true });
 }
 
 // ---------- opens ----------
