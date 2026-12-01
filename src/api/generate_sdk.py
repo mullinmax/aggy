@@ -33,6 +33,7 @@ def build_app():
     from routers.stats import stats_router
     from routers.task import task_router
     from routers.experiment import experiment_router
+    from routers.suggestion import suggestion_router
 
     app = FastAPI()
     app.include_router(admin_router, tags=["Admin"])
@@ -42,6 +43,9 @@ def build_app():
         source_template_router, prefix="/source_template", tags=["Source Templates"]
     )
     app.include_router(source_router, prefix="/source", tags=["Sources"])
+    app.include_router(
+        suggestion_router, prefix="/suggestion", tags=["Source Suggestions"]
+    )
     app.include_router(
         source_analyze_router, prefix="/source_analyze", tags=["Source Analysis"]
     )

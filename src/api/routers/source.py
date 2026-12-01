@@ -4,6 +4,7 @@ from typing import List, Union
 
 from db.feed import Feed
 from db.source import Source
+from db.source_review import remove_source_articles, snooze
 from db.source_template import SourceTemplate
 from db.user import User
 from ingest.jobs import ingest_source_now, rescrape_source
@@ -202,7 +203,7 @@ def update_source(
         **update_kwargs,
     )
 
-    if url_changed:
+    if url_changed and source.paused_at is None:
         # fetch the new URL right away instead of waiting for the schedule
         background_tasks.add_task(ingest_source_now, source)
 
@@ -263,13 +264,65 @@ def get_items(
     response_model=AcknowledgeResponse,
 )
 def delete_source(
-    feed_name_hash: str, source_name_hash: str, user: User = Depends(authenticate)
+    feed_name_hash: str,
+    source_name_hash: str,
+    remove_articles: bool = False,
+    user: User = Depends(authenticate),
 ) -> AcknowledgeResponse:
+    """Delete a source. Its articles stay in the feed unless
+    ``remove_articles`` is set, which also takes out the articles only this
+    source brought in (see ``db.source_review.remove_source_articles`` for
+    which ones are kept regardless)."""
     feed = Feed.read(user_hash=user.name_hash, name_hash=feed_name_hash)
-    source = Source.read(
-        user_hash=user.name_hash,
-        feed_hash=feed_name_hash,
-        source_hash=source_name_hash,
-    )
+    source = _read_source(user, feed_name_hash, source_name_hash)
+    if remove_articles:
+        remove_source_articles(source)
     feed.delete_source(source)
     return AcknowledgeResponse
+
+
+def _read_source(user: User, feed_name_hash: str, source_name_hash: str) -> Source:
+    try:
+        return Source.read(
+            user_hash=user.name_hash,
+            feed_hash=feed_name_hash,
+            source_hash=source_name_hash,
+        )
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Source not found")
+
+
+@source_router.post(
+    "/pause",
+    summary="Stop checking a source, or start again",
+    response_model=SourceRouteModel,
+)
+def pause_source(
+    feed_name_hash: str,
+    source_name_hash: str,
+    paused: bool = True,
+    user: User = Depends(authenticate),
+) -> SourceRouteModel:
+    source = _read_source(user, feed_name_hash, source_name_hash)
+    if source.is_feed_source:
+        raise HTTPException(
+            status_code=422,
+            detail="A feed source is never fetched, so there is nothing to pause",
+        )
+    source.set_paused(paused)
+    return SourceRouteModel.from_db_model(source)
+
+
+@source_router.post(
+    "/keep",
+    summary="Keep a source the review suggested removing, and stop suggesting it",
+    response_model=AcknowledgeResponse,
+)
+def keep_source(
+    feed_name_hash: str,
+    source_name_hash: str,
+    user: User = Depends(authenticate),
+) -> AcknowledgeResponse:
+    source = _read_source(user, feed_name_hash, source_name_hash)
+    snooze(source)
+    return AcknowledgeResponse()

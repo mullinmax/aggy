@@ -1,5 +1,6 @@
 import json
 import random
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from pydantic import StringConstraints, HttpUrl
@@ -70,6 +71,9 @@ class Source(ItemCollection):
     # Backend-specific settings: CSS selectors for "html", an entry limit and
     # cookie for "ytdlp", and so on. None for plain RSS sources.
     config: Optional[Dict[str, Any]] = None
+    # When the person chose "stop checking" for this source. Set means the
+    # ingest queue leaves it alone; its articles stay where they are.
+    paused_at: Optional[datetime] = None
 
     @property
     def name_hash(self):
@@ -216,6 +220,31 @@ class Source(ItemCollection):
         if config is not _UNSET:
             self.config = config
 
+    def set_paused(self, paused: bool) -> None:
+        """Stop checking this source, or start again.
+
+        Resuming puts it at the front of the queue, so a source that has been
+        paused for a month is caught up now rather than at its next slot.
+        """
+        with self.db_con() as cur:
+            if paused:
+                cur.execute(
+                    "UPDATE sources SET paused_at = COALESCE(paused_at, NOW()) "
+                    "WHERE user_hash = %s AND feed_hash = %s AND name_hash = %s "
+                    "RETURNING paused_at",
+                    (self.user_hash, self.feed_hash, self.name_hash),
+                )
+                row = cur.fetchone()
+                self.paused_at = row["paused_at"] if row else None
+            else:
+                cur.execute(
+                    "UPDATE sources SET paused_at = NULL, next_ingest_at = NOW() "
+                    "WHERE user_hash = %s AND feed_hash = %s AND name_hash = %s "
+                    "AND source_feed_hash IS NULL",
+                    (self.user_hash, self.feed_hash, self.name_hash),
+                )
+                self.paused_at = None
+
     def delete(self):
         with self.db_con() as cur:
             cur.execute(
@@ -336,8 +365,8 @@ class Source(ItemCollection):
         with cls.db_con() as cur:
             cur.execute(
                 "SELECT name, url, template_name_hash, template_parameters, "
-                "ingest_interval_minutes, color, source_feed_hash, kind, config "
-                "FROM sources "
+                "ingest_interval_minutes, color, source_feed_hash, kind, config, "
+                "paused_at FROM sources "
                 "WHERE user_hash = %s AND feed_hash = %s AND name_hash = %s",
                 (user_hash, feed_hash, source_hash),
             )
@@ -356,6 +385,7 @@ class Source(ItemCollection):
                 source_feed_hash=row["source_feed_hash"],
                 kind=row["kind"],
                 config=row["config"],
+                paused_at=row["paused_at"],
             )
         raise ValueError("Source not found")
 

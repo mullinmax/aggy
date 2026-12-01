@@ -108,9 +108,11 @@ function bindControls() {
   $('loadMoreBtn').onclick = () => { itemSkip += PAGE_SIZE; loadFeedItems(); };
 
   $('addSourceBtn').onclick = openAddSourceModal;
-  $('srcTabTemplate').onclick = () => switchSourceTab('template');
-  $('srcTabAnalyze').onclick = () => switchSourceTab('analyze');
-  $('srcTabFeed').onclick = () => switchSourceTab('feed');
+  $('suggestedRefreshBtn').onclick = refreshSuggestions;
+  $('srcOptTemplate').onclick = () => switchSourceTab('template');
+  $('srcOptAnalyze').onclick = () => switchSourceTab('analyze');
+  $('srcOptFeed').onclick = () => switchSourceTab('feed');
+  $('addSourceBackBtn').onclick = sourceViewBack;
   $('analyzeForm').onsubmit = handleAddByUrl;
   $('analyzeBackBtn').onclick = resetAnalyzeTab;
   $('analyzeAddBtn').onclick = handleCreateAnalyzedSource;
@@ -3231,6 +3233,103 @@ async function loadSources() {
     render(list, h('div', { class: 'text-center py-16 text-base-content/50' }, 'Failed to load sources'));
     toast(err.message, 'alert-error');
   }
+  loadSourceReview();
+}
+
+// ---------- "Consider removing" ----------
+
+const REVIEW_REASON_LABELS = {
+  quiet: 'Gone quiet',
+  broken: 'Broken',
+  downvoted: 'Mostly downvoted',
+};
+
+// Sources the server thinks are no longer earning their place, shown above
+// the source list. Hidden entirely when there are none: a healthy feed
+// shouldn't carry an empty box.
+async function loadSourceReview() {
+  const box = $('sourceReview');
+  if (!currentFeed) return;
+  const feedHash = currentFeed.feed_name_hash;
+  let rows = [];
+  try {
+    rows = await sdk.feedSourceReview({ feed_name_hash: feedHash });
+  } catch (err) {
+    // the review is a suggestion; failing to load it must not cost the list
+    console.warn('Source review failed', err);
+  }
+  if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return;
+  if (!rows.length) {
+    box.classList.add('hidden');
+    render(box);
+    return;
+  }
+  box.classList.remove('hidden');
+  render(box,
+    h('div', { class: 'border border-warning/40 bg-warning/5 rounded-lg p-3' },
+      h('div', { class: 'font-medium text-sm mb-1' }, `Consider removing (${rows.length})`),
+      h('div', { class: 'text-xs text-base-content/60 mb-3' },
+        'These sources have gone quiet, keep failing, or bring in articles you mostly downvote.'),
+      ...rows.map(sourceReviewCard)));
+}
+
+function sourceReviewCard({ source, reasons }) {
+  return h('div', { class: 'flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2 last:mb-0' },
+    h('div', { class: 'min-w-0' },
+      h('div', { class: 'font-medium text-sm flex items-center gap-2 flex-wrap' },
+        h('span', {
+          class: 'inline-block w-2.5 h-2.5 rounded-full flex-shrink-0',
+          style: `background:${sourceColor(source.source_name, source.source_color)}`,
+        }),
+        source.source_name,
+        ...reasons.map((r) => h('span', {
+          class: `badge badge-sm whitespace-nowrap ${r.kind === 'broken' ? 'badge-error' : 'badge-warning'} badge-outline`,
+        }, REVIEW_REASON_LABELS[r.kind] || r.kind))),
+      ...reasons.map((r) => h('div', { class: 'text-xs text-base-content/60 mt-1 break-words' }, r.summary))),
+    h('div', { class: 'flex gap-1 flex-shrink-0 flex-wrap sm:justify-end -ml-2 sm:ml-0' },
+      h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: "Keep this source and don't suggest removing it for 90 days",
+        onclick: () => keepReviewedSource(source),
+      }, 'Keep it'),
+      h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: 'Keep the source and its articles, but stop fetching it',
+        onclick: () => setSourcePaused(source, true),
+      }, 'Stop checking'),
+      h('button', {
+        class: 'btn btn-ghost btn-xs text-error',
+        onclick: () => openRemoveSourceModal(source),
+      }, 'Remove…')));
+}
+
+async function keepReviewedSource(source) {
+  try {
+    await sdk.sourceKeep({
+      feed_name_hash: currentFeed.feed_name_hash,
+      source_name_hash: source.source_name_hash,
+    });
+    toast(`Keeping "${source.source_name}"`);
+    loadSourceReview();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function setSourcePaused(source, paused) {
+  try {
+    await sdk.sourcePause({
+      feed_name_hash: currentFeed.feed_name_hash,
+      source_name_hash: source.source_name_hash,
+      paused,
+    });
+    toast(paused
+      ? `Stopped checking "${source.source_name}"`
+      : `Checking "${source.source_name}" again`);
+    loadSources();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
 }
 
 // "60" -> "every hour", "1440" -> "daily" — for the source list row.
@@ -3253,9 +3352,12 @@ function sourceRow(source) {
     ? `checked ${timeAgo(source.source_last_ingested_at)}`
     : 'not checked yet';
   const interval = intervalLabel(source.source_ingest_interval_minutes);
+  const paused = !!source.source_paused_at;
   const meta = isFeed
     ? `${count} article${count === 1 ? '' : 's'} · shared from another feed`
-    : `${count} article${count === 1 ? '' : 's'} · ${checked}${interval ? ` · checks ${interval}` : ''}`;
+    : paused
+      ? `${count} article${count === 1 ? '' : 's'} · paused ${timeAgo(source.source_paused_at)}`
+      : `${count} article${count === 1 ? '' : 's'} · ${checked}${interval ? ` · checks ${interval}` : ''}`;
   const actions = [
     h('button', {
       class: 'btn btn-ghost btn-xs',
@@ -3273,24 +3375,32 @@ function sourceRow(source) {
       class: 'btn btn-ghost btn-xs',
       onclick: () => openEditSourceModal(source),
     }, 'Edit'));
+    if (paused) {
+      actions.push(h('button', {
+        class: 'btn btn-ghost btn-xs',
+        title: 'Start fetching this source again',
+        onclick: () => setSourcePaused(source, false),
+      }, 'Resume'));
+    }
   }
   actions.push(h('button', {
     class: 'btn btn-ghost btn-xs text-error',
-    onclick: () => confirmDeleteSource(source),
+    onclick: () => (isFeed ? confirmDeleteSource(source) : openRemoveSourceModal(source)),
   }, 'Remove'));
-  return h('div', { class: 'flex items-center justify-between gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2' },
-    h('div', { class: 'min-w-0' },
+  return h('div', { class: 'flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 p-3 bg-base-200 border border-base-300 rounded-lg mb-2' },
+    h('div', { class: 'min-w-0 w-full sm:w-auto' },
       h('div', { class: 'font-medium text-sm flex items-center gap-2' },
         h('span', {
           class: 'inline-block w-2.5 h-2.5 rounded-full flex-shrink-0',
           style: `background:${sourceColor(source.source_name, source.source_color)}`,
         }),
-        source.source_name),
+        source.source_name,
+        paused && h('span', { class: 'badge badge-sm badge-ghost' }, 'Paused')),
       h('div', { class: 'text-xs text-base-content/40 truncate' }, subtitle),
       h('div', { class: 'text-xs text-base-content/60 mt-1' }, meta),
       source.source_last_ingest_error && h('div', { class: 'text-xs text-error mt-1' },
         `Last check failed: ${source.source_last_ingest_error}`)),
-    h('div', { class: 'flex gap-1 flex-shrink-0' }, ...actions));
+    h('div', { class: 'flex gap-1 flex-shrink-0 flex-wrap -ml-2 sm:ml-0' }, ...actions));
 }
 
 // Jump to the article list showing only this source, by seeding the source
@@ -3422,6 +3532,48 @@ async function handleUpdateSource() {
   }
 }
 
+// The three ways to let go of a fetched source. A feed source (a mirror of
+// another feed) has no articles of its own and is never fetched, so it keeps
+// the plain confirm below.
+function openRemoveSourceModal(source) {
+  $('removeSourceTitle').textContent = `Remove "${source.source_name}"?`;
+  const feedHash = currentFeed.feed_name_hash;
+  const remove = async (removeArticles) => {
+    try {
+      await sdk.sourceDelete({
+        feed_name_hash: feedHash,
+        source_name_hash: source.source_name_hash,
+        remove_articles: removeArticles,
+      });
+      closeModal('removeSourceModal');
+      toast(removeArticles ? 'Source and its articles removed' : 'Source removed');
+      loadSources();
+    } catch (err) {
+      toast(err.message, 'alert-error');
+    }
+  };
+  $('removeSourceKeepBtn').onclick = () => remove(false);
+  // the only answer here that can't be taken back asks twice
+  const allBtn = $('removeSourceAllBtn');
+  allBtn.dataset.armed = '';
+  allBtn.querySelector('.font-medium').textContent = 'Remove with its articles';
+  allBtn.onclick = () => {
+    if (!allBtn.dataset.armed) {
+      allBtn.dataset.armed = '1';
+      allBtn.querySelector('.font-medium').textContent = 'Click again to remove with its articles';
+      return;
+    }
+    remove(true);
+  };
+  const pauseBtn = $('removeSourcePauseBtn');
+  pauseBtn.classList.toggle('hidden', !!source.source_paused_at);
+  pauseBtn.onclick = async () => {
+    closeModal('removeSourceModal');
+    await setSourcePaused(source, true);
+  };
+  showModal('removeSourceModal');
+}
+
 function confirmDeleteSource(source) {
   confirmDialog({
     title: 'Remove Source',
@@ -3438,14 +3590,46 @@ function confirmDeleteSource(source) {
   });
 }
 
+// The Add Source window is a home view (suggestions plus the other ways to
+// add a source) and one view per way. 'suggested' is the home view too.
+const SOURCE_VIEW_TITLES = {
+  home: 'Add Source',
+  template: 'Choose a template',
+  analyze: 'Add from a URL',
+  feed: 'Add another feed',
+};
+let sourceView = 'home';
+
 function switchSourceTab(tab) {
-  $('srcTabTemplate').classList.toggle('tab-active', tab === 'template');
-  $('srcTabAnalyze').classList.toggle('tab-active', tab === 'analyze');
-  $('srcTabFeed').classList.toggle('tab-active', tab === 'feed');
+  if (tab === 'suggested') tab = 'home';
+  sourceView = tab;
+  $('sourceTabHome').classList.toggle('hidden', tab !== 'home');
   $('sourceTabTemplate').classList.toggle('hidden', tab !== 'template');
   $('sourceTabAnalyze').classList.toggle('hidden', tab !== 'analyze');
   $('sourceTabFeed').classList.toggle('hidden', tab !== 'feed');
+  $('addSourceBackBtn').classList.toggle('hidden', tab === 'home');
+  updateSourceTitle();
+  $('addSourceBody').scrollTop = 0;
   if (tab === 'feed') loadFeedSourceOptions();
+}
+
+function updateSourceTitle() {
+  $('addSourceTitle').textContent = sourceView === 'template' && selectedTemplate
+    ? `Configure ${selectedTemplate.user_friendly_name || selectedTemplate.name}`
+    : SOURCE_VIEW_TITLES[sourceView];
+}
+
+// The header's back arrow: one step back inside a view that has steps,
+// otherwise back to the home view.
+function sourceViewBack() {
+  if (sourceView === 'template' && selectedTemplate) {
+    clearTemplateSelection();
+  } else if (sourceView === 'analyze' && $('analyzeInputStep').classList.contains('hidden')) {
+    resetAnalyzeTab();
+  } else {
+    switchSourceTab('home');
+  }
+  $('addSourceBody').scrollTop = 0;
 }
 
 // List the user's other feeds as candidate feed-sources. The current feed and
@@ -3475,7 +3659,7 @@ async function loadFeedSourceOptions() {
           h('div', { class: 'text-xs text-base-content/50' },
             `${f.feed_item_count ?? 0} article${(f.feed_item_count ?? 0) === 1 ? '' : 's'}`)),
         h('button', {
-          class: 'btn btn-primary btn-xs flex-shrink-0',
+          class: 'btn btn-primary btn-sm flex-shrink-0',
           onclick: (e) => handleAddFeedSource(f, e.currentTarget),
         }, 'Add'))));
   } catch (err) {
@@ -3578,8 +3762,8 @@ async function handleAddByUrl(e) {
         template_name_hash: detected.template_name_hash,
       };
       $('analyzeFeedNotice').textContent = isVideo
-        ? '✓ Recognized as a video listing — read as metadata only, nothing is downloaded.'
-        : '✓ Detected an RSS/Atom feed — no scraping needed.';
+        ? '✓ Recognized as a video listing. Read as metadata only, nothing is downloaded.'
+        : '✓ Detected an RSS/Atom feed. No scraping needed.';
       $('analyzeFeedUrlLabel').textContent = isVideo ? 'Listing URL' : 'Feed URL';
       $('analyzeFeedName').value = detected.suggested_source_name || '';
       $('analyzeFeedUrl').textContent = detectedFeed.url;
@@ -4212,6 +4396,155 @@ function openAddSourceModal() {
   clearTemplateSelection();
   resetAnalyzeTab();
   searchTemplates();
+  // hold the home view back until we know whether there are suggestions, so
+  // it doesn't rearrange itself under the person's finger
+  $('sourceHomeLoading').classList.remove('hidden');
+  $('sourceSuggestedSection').classList.add('hidden');
+  $('sourceOptionsSection').classList.add('hidden');
+  switchSourceTab('home');
+  loadSuggestions();
+}
+
+// Lay out the home view. With suggestions they lead, and the other ways to
+// add a source sit in a compact row pinned below them; without, the other
+// ways lead as full cards and the suggestions shrink to a line of status
+// text underneath.
+function layoutSourceHome(hasSuggestions) {
+  $('sourceHomeLoading').classList.add('hidden');
+  $('sourceSuggestedSection').classList.remove('hidden');
+  $('sourceOptionsSection').classList.remove('hidden');
+  $('sourceSuggestedSection').classList.toggle('order-last', !hasSuggestions);
+  $('sourceOptionsSection').toggleAttribute('data-compact', hasSuggestions);
+  $('suggestedIntro').classList.toggle('hidden', !hasSuggestions);
+  $('suggestedHeading').textContent = hasSuggestions ? 'Suggested for this feed' : 'Suggestions';
+  $('sourceOptionsHeading').textContent = hasSuggestions
+    ? 'Or add one yourself' : 'How do you want to add a source?';
+}
+
+// ---------- suggested sources ----------
+
+let suggestionPoll = null;
+
+// Renders the suggestions on the home view and returns how many there are.
+async function loadSuggestions() {
+  const list = $('suggestedList');
+  const badge = $('srcTabSuggestedCount');
+  if (!currentFeed) { layoutSourceHome(false); return 0; }
+  const feedHash = currentFeed.feed_name_hash;
+  let data;
+  try {
+    data = await sdk.suggestionList({ feed_name_hash: feedHash });
+  } catch (err) {
+    render(list, h('div', { class: 'text-sm text-base-content/50' }, 'Couldn\'t load suggestions'));
+    layoutSourceHome(false);
+    return 0;
+  }
+  if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return 0;
+  const { suggestions, votes, votes_needed: needed, checking } = data;
+  badge.textContent = suggestions.length;
+  badge.classList.toggle('hidden', !suggestions.length);
+  $('suggestedRefreshBtn').disabled = checking || votes < needed;
+  // with too few votes there is nothing to check; the message below says so
+  $('suggestedRefreshBtn').classList.toggle('hidden', votes < needed);
+  $('suggestedRefreshBtn').textContent = checking ? 'Checking…' : 'Check for more';
+
+  clearTimeout(suggestionPoll);
+  if (checking) suggestionPoll = setTimeout(loadSuggestions, 5000);
+
+  if (!suggestions.length) {
+    let message;
+    if (votes < needed) {
+      const more = needed - votes;
+      message = `Vote on ${more} more article${more === 1 ? '' : 's'} in this feed and Aggy will start suggesting sources for it.`;
+    } else if (checking) {
+      message = 'Looking for sources now. This can take a minute.';
+    } else if (data.last_checked_at) {
+      message = `Nothing to suggest right now. Last checked ${timeAgo(data.last_checked_at)}.`;
+    } else {
+      message = 'No suggestions yet. Aggy looks once a day, or press "Check for more".';
+    }
+    render(list, h('div', { class: 'text-sm text-base-content/50' }, message));
+    layoutSourceHome(false);
+    return 0;
+  }
+  render(list, suggestions.map(suggestionCard));
+  layoutSourceHome(true);
+  return suggestions.length;
+}
+
+function suggestionCard(s) {
+  const origin = s.followed_in_feed_name
+    ? `Suggested from ${s.followed_in_feed_name}`
+    : s.found_in_feed_name ? `Found through ${s.found_in_feed_name}` : null;
+  const titles = (s.titles || []).filter(Boolean);
+  const nameInput = h('input', {
+    type: 'text', class: 'input input-bordered input-sm w-full hidden mt-2', value: s.label,
+    'aria-label': 'Source name',
+  });
+  const addBtn = h('button', { class: 'btn btn-primary btn-sm px-5' }, 'Add');
+  addBtn.onclick = () => addSuggestion(s, nameInput, addBtn);
+  return h('div', { class: 'p-3 bg-base-200 border border-base-300 rounded-lg mb-2 last:mb-0' },
+    h('div', { class: 'flex flex-col sm:flex-row sm:items-start justify-between gap-2' },
+      h('div', { class: 'min-w-0' },
+        h('div', { class: 'font-medium text-sm flex items-center gap-2 flex-wrap' },
+          s.label,
+          !s.followed_in_feed_name && h('span', { class: 'badge badge-sm badge-ghost whitespace-nowrap' }, s.source_type),
+          origin && h('span', { class: 'badge badge-sm badge-info badge-outline whitespace-nowrap' }, origin)),
+        h('div', { class: 'text-xs text-base-content/70 mt-1' },
+          `${s.sample_hits} of its last ${s.sample_size} posts would rank in the top half of this feed.`),
+        h('div', { class: 'text-xs text-base-content/50 mt-0.5' }, s.why),
+        titles.length ? h('ul', { class: 'text-xs text-base-content/50 mt-1 list-disc ml-4' },
+          titles.map((t) => h('li', { class: 'truncate' }, t))) : null),
+      h('div', { class: 'flex gap-1 flex-shrink-0 justify-end' },
+        h('button', {
+          class: 'btn btn-ghost btn-sm',
+          title: "Don't suggest this source again",
+          onclick: () => dismissSuggestion(s),
+        }, 'Not interested'),
+        addBtn)),
+    nameInput);
+}
+
+async function addSuggestion(s, nameInput, btn) {
+  btn.disabled = true;
+  try {
+    await sdk.suggestionAdd({
+      feed_name_hash: currentFeed.feed_name_hash,
+      candidate_key: s.candidate_key,
+      source_name: nameInput.value.trim() || s.label,
+    });
+    toast(`Source "${nameInput.value.trim() || s.label}" added`);
+    loadSuggestions();
+    loadSources();
+    setTimeout(loadSources, 5000);
+  } catch (err) {
+    btn.disabled = false;
+    // most likely a name clash: let the person pick another name
+    nameInput.classList.remove('hidden');
+    nameInput.focus();
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function dismissSuggestion(s) {
+  try {
+    await sdk.suggestionDismiss({
+      feed_name_hash: currentFeed.feed_name_hash,
+      candidate_key: s.candidate_key,
+    });
+    loadSuggestions();
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
+}
+
+async function refreshSuggestions() {
+  try {
+    await sdk.suggestionRefresh({ feed_name_hash: currentFeed.feed_name_hash });
+    setTimeout(loadSuggestions, 500);
+  } catch (err) {
+    toast(err.message, 'alert-error');
+  }
 }
 
 async function searchTemplates() {
@@ -4245,17 +4578,17 @@ async function selectTemplate(hash) {
     const tmpl = await sdk.sourceTemplateGet({ name_hash: hash });
     selectedTemplate = tmpl;
     // swap the modal from browse mode to a clean configure view
-    $('addSourceTitle').textContent = `Configure ${tmpl.user_friendly_name || tmpl.name}`;
+    updateSourceTitle();
     // keep the provenance visible while configuring: which service will fetch
     // this, from which site, and how it will be read
     render($('templateAbout'),
       h('div', { class: 'flex items-center gap-2 flex-wrap' }, ...templateBadges(tmpl)),
       tmpl.site_domain && h('div', { class: 'text-xs text-base-content/40 mt-1' }, tmpl.site_domain),
       tmpl.description && h('div', { class: 'text-xs text-base-content/50 mt-1' }, tmpl.description));
-    $('sourceTabs').classList.add('hidden');
-    $('templateSearch').classList.add('hidden');
+    $('templateSearchBar').classList.add('hidden');
     $('templateList').classList.add('hidden');
     $('templateParams').classList.remove('hidden');
+    $('addSourceBody').scrollTop = 0;
     const nameInput = $('templateSourceName');
     const baseName = tmpl.user_friendly_name || tmpl.name || '';
     nameInput.value = baseName;
@@ -4317,9 +4650,8 @@ function templateParamField(key, param, current) {
 
 function clearTemplateSelection() {
   selectedTemplate = null;
-  $('addSourceTitle').textContent = 'Add Source';
-  $('sourceTabs').classList.remove('hidden');
-  $('templateSearch').classList.remove('hidden');
+  updateSourceTitle();
+  $('templateSearchBar').classList.remove('hidden');
   $('templateList').classList.remove('hidden');
   $('templateParams').classList.add('hidden');
 }

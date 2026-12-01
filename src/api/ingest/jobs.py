@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from constants import SOURCE_READ_INTERVAL_MINUTES
 from db.base import get_db_con
+from discovery.mentions import clear_mentions
 from db.feed import Feed
 from db.item import (
     ImageEmbedError,
@@ -94,7 +95,7 @@ def source_ingestion_job() -> None:
         cur.execute(
             "SELECT user_hash, feed_hash, name_hash FROM sources "
             "WHERE next_ingest_at <= NOW() + interval '1 minute' "
-            "AND kind <> ALL(%s) "
+            "AND kind <> ALL(%s) AND paused_at IS NULL "
             "ORDER BY next_ingest_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
             (UNSCHEDULED_KINDS,),
         )
@@ -534,6 +535,11 @@ def _rescrape_item(
         # fills it in, which is better than being scored on words it no
         # longer says.
         merged.embeddings = None
+
+    if text_changed or fresh:
+        # what the article links to may have changed with its text; the
+        # mentions pass reads it again
+        clear_mentions(item.url_hash)
 
     if (text_changed or fresh) and embedding_model is not None:
         try:

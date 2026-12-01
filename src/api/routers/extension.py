@@ -32,6 +32,7 @@ from ingest.item.open_graph import ingest_open_graph_item
 from ingest.item.reddit import ingest_reddit_item, is_reddit_post
 from ingest.backends import get_backend
 from ingest.jobs import ingest_source_now
+from discovery.options import OptionError, source_from_option
 from route_models.extension import (
     CreateSourceRequest,
     PreviewSourceRequest,
@@ -183,64 +184,22 @@ def create_source(
     user: User = Depends(authenticate),
 ) -> SourceRouteModel:
     feed = _require_feed(user, request.feed_hash)
-    option = request.option
     name = request.source_name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Source name cannot be empty")
 
-    if option.strategy == "scrape":
-        parameters = dict(request.parameters or {})
-        if not parameters.get("home_page"):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "A scraped source needs the selectors from an analysis "
-                    "pass (parameters, including home_page)"
-                ),
-            )
-        if request.cookie:
-            parameters["cookie"] = request.cookie
-        source = Source(
-            user_hash=user.name_hash,
-            feed_hash=feed.name_hash,
-            name=name,
-            url=parameters["home_page"],
-            kind="html",
-            config={**parameters, "render": request.rendered},
+    try:
+        source = source_from_option(
+            user.name_hash,
+            feed.name_hash,
+            request.option,
+            name,
+            parameters=request.parameters,
+            cookie=request.cookie,
+            rendered=request.rendered,
         )
-    elif option.strategy == "template":
-        template = SourceTemplate.read(name_hash=option.template_name_hash or "")
-        if template is None:
-            raise HTTPException(status_code=404, detail="Source template not found")
-        parameters = dict(option.template_parameters or {})
-        if request.cookie and "cookie" in template.parameters:
-            parameters["cookie"] = request.cookie
-        try:
-            source_url = template.create_rss_url(**parameters)
-        except Exception as e:
-            raise HTTPException(status_code=422, detail=str(e))
-        source = Source(
-            user_hash=user.name_hash,
-            feed_hash=feed.name_hash,
-            name=name,
-            url=source_url,
-            template_name_hash=template.name_hash,
-            template_parameters=parameters,
-            kind=template.kind,
-        )
-    elif option.strategy == "rss":
-        if not option.feed_url:
-            raise HTTPException(status_code=422, detail="This option has no feed URL")
-        source = Source(
-            user_hash=user.name_hash,
-            feed_hash=feed.name_hash,
-            name=name,
-            url=option.feed_url,
-        )
-    else:
-        raise HTTPException(
-            status_code=422, detail=f"Unknown strategy '{option.strategy}'"
-        )
+    except OptionError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
 
     if source.exists():
         raise HTTPException(

@@ -411,6 +411,8 @@
         <button class="btn btn-ghost btn-sm" id="sourcesBackBtn">&larr; Back to articles</button>
         <button class="btn btn-primary btn-sm" id="addSourceBtn">+ Add Source</button>
       </div>
+      <!-- "Consider removing": quiet, broken and downvoted sources -->
+      <div id="sourceReview" class="hidden mb-4"></div>
       <div id="sourceList"></div>
       <div class="mt-8 pt-4 border-t border-base-300 flex justify-end gap-2">
         <button class="btn btn-ghost btn-sm" id="renameFeedBtn">Rename Feed</button>
@@ -591,21 +593,100 @@
 </dialog>
 
 <!-- Add Source Modal -->
-<dialog class="modal" id="addSourceModal">
-  <div class="modal-box max-w-2xl">
-    <h3 class="text-lg font-bold mb-4" id="addSourceTitle">Add Source</h3>
-
-    <div role="tablist" class="tabs tabs-boxed mb-4" id="sourceTabs">
-      <a role="tab" class="tab tab-active" id="srcTabTemplate">From Template</a>
-      <a role="tab" class="tab" id="srcTabAnalyze">From URL</a>
-      <a role="tab" class="tab" id="srcTabFeed">Another Feed</a>
+<!-- A bottom sheet on phones, a centred dialog from sm up. It opens on a home
+     view (suggestions plus the three other ways to add a source); each way
+     opens its own view, with a back arrow in the header. -->
+<dialog class="modal modal-bottom sm:modal-middle" id="addSourceModal">
+  <div class="modal-box p-0 flex flex-col overflow-hidden w-full sm:max-w-2xl h-[92dvh] max-h-[92dvh] sm:h-auto sm:max-h-[85vh]">
+    <div class="flex items-center gap-1 pl-3 pr-3 sm:pl-4 py-3 border-b border-base-300 flex-none">
+      <button type="button" class="btn btn-ghost btn-circle btn-sm hidden" id="addSourceBackBtn" aria-label="Back" title="Back">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+        </svg>
+      </button>
+      <h3 class="text-lg font-bold flex-1 min-w-0 truncate px-2" id="addSourceTitle">Add Source</h3>
+      <button type="button" class="btn btn-ghost btn-circle btn-sm" data-close-modal aria-label="Close">✕</button>
     </div>
 
-    <!-- Template Tab -->
-    <div id="sourceTabTemplate">
-      <input type="text" class="input input-bordered w-full mb-3" id="templateSearch" placeholder="Search templates by name, site, or provider (Reddit, youtube.com, RSSHub...)">
-      <div class="max-h-[60vh] overflow-y-auto border border-base-300 rounded-lg" id="templateList"></div>
-      <div id="templateParams" class="hidden mt-3">
+    <div class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 sm:px-6 py-4" id="addSourceBody">
+
+    <!-- Home view: suggestions first when there are some, then the other ways in -->
+    <div id="sourceTabHome" class="flex flex-col gap-6">
+      <div id="sourceHomeLoading" class="py-10 text-center">
+        <span class="loading loading-spinner loading-md text-base-content/40"></span>
+      </div>
+
+      <!-- Sources this feed's model rates well. Moves below the options, and
+           shrinks to a line of text, when there is nothing to suggest. -->
+      <section id="sourceSuggestedSection" class="hidden">
+        <div class="flex items-center justify-between gap-2 min-h-8">
+          <h4 class="font-semibold text-sm flex items-center gap-2">
+            <span id="suggestedHeading">Suggested for this feed</span>
+            <span class="badge badge-sm badge-primary hidden" id="srcTabSuggestedCount"></span>
+          </h4>
+          <button type="button" class="btn btn-ghost btn-sm flex-shrink-0 -mr-3" id="suggestedRefreshBtn">Check for more</button>
+        </div>
+        <p class="text-xs text-base-content/60 mb-3" id="suggestedIntro">
+          Sources your upvoted articles point to, checked against what this feed's
+          model thinks you'd like.
+        </p>
+        <div id="suggestedList"></div>
+      </section>
+
+      <!-- The other ways to add a source. Full cards with descriptions when
+           they lead the view; with suggestions above them they become a
+           compact row pinned to the bottom (data-compact), always in reach. -->
+      <section id="sourceOptionsSection" class="hidden group/opts data-[compact]:sticky data-[compact]:-bottom-4 data-[compact]:z-10 data-[compact]:-mb-4 data-[compact]:-mx-4 data-[compact]:px-4 sm:data-[compact]:-mx-6 sm:data-[compact]:px-6 data-[compact]:pt-3 data-[compact]:pb-4 data-[compact]:bg-base-100 data-[compact]:border-t data-[compact]:border-base-300">
+        <h4 class="font-semibold text-sm mb-2 min-h-8 flex items-center group-data-[compact]/opts:font-normal group-data-[compact]/opts:text-xs group-data-[compact]/opts:text-base-content/60 group-data-[compact]/opts:min-h-0" id="sourceOptionsHeading">Add a source yourself</h4>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 group-data-[compact]/opts:grid-cols-3">
+          <button type="button" id="srcOptTemplate" class="flex sm:flex-col items-center sm:items-start gap-3 text-left p-3 sm:p-4 rounded-lg border border-base-300 bg-base-200 hover:bg-base-300 hover:border-primary/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary transition-colors group-data-[compact]/opts:flex-col group-data-[compact]/opts:sm:flex-row group-data-[compact]/opts:items-center group-data-[compact]/opts:gap-1.5 group-data-[compact]/opts:sm:gap-3 group-data-[compact]/opts:p-2 group-data-[compact]/opts:sm:px-3 group-data-[compact]/opts:text-center group-data-[compact]/opts:sm:text-left">
+            <span class="flex-none w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center group-data-[compact]/opts:w-8 group-data-[compact]/opts:h-8">
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M4 5a1 1 0 011-1h5a1 1 0 011 1v5a1 1 0 01-1 1H5a1 1 0 01-1-1V5zm9 0a1 1 0 011-1h5a1 1 0 011 1v5a1 1 0 01-1 1h-5a1 1 0 01-1-1V5zm-9 9a1 1 0 011-1h5a1 1 0 011 1v5a1 1 0 01-1 1H5a1 1 0 01-1-1v-5zm9 0a1 1 0 011-1h5a1 1 0 011 1v5a1 1 0 01-1 1h-5a1 1 0 01-1-1v-5z" />
+              </svg>
+            </span>
+            <span class="flex-1 min-w-0">
+              <span class="block font-medium text-sm group-data-[compact]/opts:text-xs group-data-[compact]/opts:sm:text-sm">From a template</span>
+              <span class="block text-xs text-base-content/60 mt-0.5 group-data-[compact]/opts:hidden">Reddit, YouTube, GitHub and many other sites, ready to fill in.</span>
+            </span>
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 flex-none text-base-content/40 sm:hidden group-data-[compact]/opts:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" /></svg>
+          </button>
+          <button type="button" id="srcOptAnalyze" class="flex sm:flex-col items-center sm:items-start gap-3 text-left p-3 sm:p-4 rounded-lg border border-base-300 bg-base-200 hover:bg-base-300 hover:border-primary/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary transition-colors group-data-[compact]/opts:flex-col group-data-[compact]/opts:sm:flex-row group-data-[compact]/opts:items-center group-data-[compact]/opts:gap-1.5 group-data-[compact]/opts:sm:gap-3 group-data-[compact]/opts:p-2 group-data-[compact]/opts:sm:px-3 group-data-[compact]/opts:text-center group-data-[compact]/opts:sm:text-left">
+            <span class="flex-none w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center group-data-[compact]/opts:w-8 group-data-[compact]/opts:h-8">
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+              </svg>
+            </span>
+            <span class="flex-1 min-w-0">
+              <span class="block font-medium text-sm group-data-[compact]/opts:text-xs group-data-[compact]/opts:sm:text-sm">From a URL</span>
+              <span class="block text-xs text-base-content/60 mt-0.5 group-data-[compact]/opts:hidden">Paste an RSS feed or the address of any page that lists articles.</span>
+            </span>
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 flex-none text-base-content/40 sm:hidden group-data-[compact]/opts:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" /></svg>
+          </button>
+          <button type="button" id="srcOptFeed" class="flex sm:flex-col items-center sm:items-start gap-3 text-left p-3 sm:p-4 rounded-lg border border-base-300 bg-base-200 hover:bg-base-300 hover:border-primary/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary transition-colors group-data-[compact]/opts:flex-col group-data-[compact]/opts:sm:flex-row group-data-[compact]/opts:items-center group-data-[compact]/opts:gap-1.5 group-data-[compact]/opts:sm:gap-3 group-data-[compact]/opts:p-2 group-data-[compact]/opts:sm:px-3 group-data-[compact]/opts:text-center group-data-[compact]/opts:sm:text-left">
+            <span class="flex-none w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center group-data-[compact]/opts:w-8 group-data-[compact]/opts:h-8">
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+              </svg>
+            </span>
+            <span class="flex-1 min-w-0">
+              <span class="block font-medium text-sm group-data-[compact]/opts:text-xs group-data-[compact]/opts:sm:text-sm">Another feed</span>
+              <span class="block text-xs text-base-content/60 mt-0.5 group-data-[compact]/opts:hidden">Pull one of your other feeds into this one.</span>
+            </span>
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 flex-none text-base-content/40 sm:hidden group-data-[compact]/opts:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" /></svg>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Template view -->
+    <div id="sourceTabTemplate" class="hidden">
+      <!-- the search box stays put while the list scrolls under it -->
+      <div class="sticky -top-4 z-10 -mt-4 pt-4 pb-3 bg-base-100" id="templateSearchBar">
+        <input type="search" class="input input-bordered w-full" id="templateSearch" placeholder="Search by name or site" aria-label="Search templates by name, site, or provider">
+      </div>
+      <div class="border border-base-300 rounded-lg" id="templateList"></div>
+      <div id="templateParams" class="hidden">
         <div id="templateAbout" class="mb-3"></div>
         <div class="form-control mb-3">
           <label class="label" for="templateSourceName"><span class="label-text">Source Name</span></label>
@@ -613,23 +694,23 @@
         </div>
         <div id="templateParamFields"></div>
         <div class="flex gap-2 justify-end mt-4">
-          <button class="btn btn-ghost btn-sm" id="templateBackBtn">Back</button>
-          <button class="btn btn-primary btn-sm" id="templateAddBtn">Add Source</button>
+          <button class="btn btn-ghost" id="templateBackBtn">Back</button>
+          <button class="btn btn-primary" id="templateAddBtn">Add Source</button>
         </div>
       </div>
     </div>
 
-    <!-- Another Feed Tab -->
+    <!-- Another Feed view -->
     <div id="sourceTabFeed" class="hidden">
       <p class="text-sm text-base-content/60 mb-3">
         Pull another of your feeds into this one as a source. Its articles
-        appear here, and votes are shared — an up- or down-vote on an article in
+        appear here, and votes are shared: an up- or down-vote on an article in
         either feed trains the ranking models for every feed it appears in.
       </p>
-      <div class="max-h-[60vh] overflow-y-auto border border-base-300 rounded-lg" id="feedSourceList"></div>
+      <div class="border border-base-300 rounded-lg" id="feedSourceList"></div>
     </div>
 
-    <!-- From URL Tab (auto-detects RSS feed vs. website to scrape) -->
+    <!-- From URL view (auto-detects RSS feed vs. website to scrape) -->
     <div id="sourceTabAnalyze" class="hidden">
       <div id="analyzeInputStep">
         <p class="text-sm text-base-content/60 mb-3">
@@ -642,7 +723,7 @@
         <form id="analyzeForm">
           <div class="form-control mb-3">
             <label class="label" for="analyzeUrl"><span class="label-text">Feed or website URL</span></label>
-            <input type="url" class="input input-bordered w-full" id="analyzeUrl" placeholder="https://example.com/rss.xml or https://example.com/blog/" required>
+            <input type="url" class="input input-bordered w-full" id="analyzeUrl" placeholder="https://example.com/blog/" required>
           </div>
           <div class="form-control mb-3">
             <label class="label" for="analyzeCookie">
@@ -656,7 +737,7 @@
             </span></label>
           </div>
           <div class="flex justify-end">
-            <button type="submit" class="btn btn-primary btn-sm" id="analyzeBtn">Add Source</button>
+            <button type="submit" class="btn btn-primary" id="analyzeBtn">Add Source</button>
           </div>
         </form>
         <div id="analyzeProgress" class="hidden text-sm text-base-content/60 mt-3">
@@ -668,7 +749,7 @@
       <!-- Shown when the URL is detected to be an RSS/Atom feed -->
       <div id="analyzeFeedStep" class="hidden">
         <p class="text-sm text-success mb-3" id="analyzeFeedNotice">
-          ✓ Detected an RSS/Atom feed — no scraping needed.
+          ✓ Detected an RSS/Atom feed. No scraping needed.
         </p>
         <div class="form-control mb-3">
           <label class="label" for="analyzeFeedName"><span class="label-text">Source Name</span></label>
@@ -679,8 +760,8 @@
           <div class="text-xs text-base-content/50 break-all font-mono border border-base-300 rounded-lg p-2" id="analyzeFeedUrl"></div>
         </div>
         <div class="flex gap-2 justify-end mt-4">
-          <button class="btn btn-ghost btn-sm" id="analyzeFeedBackBtn">Back</button>
-          <button class="btn btn-primary btn-sm" id="analyzeFeedAddBtn">Add Source</button>
+          <button class="btn btn-ghost" id="analyzeFeedBackBtn">Back</button>
+          <button class="btn btn-primary" id="analyzeFeedAddBtn">Add Source</button>
         </div>
       </div>
 
@@ -694,12 +775,13 @@
           <span class="label-text font-medium">Preview</span>
           <span class="text-xs text-base-content/40" id="analyzePreviewStatus"></span>
         </div>
-        <div class="max-h-[40vh] overflow-y-auto border border-base-300 rounded-lg" id="analyzePreview"></div>
+        <div class="max-h-[40vh] overflow-y-auto overflow-x-hidden border border-base-300 rounded-lg" id="analyzePreview"></div>
         <div class="flex gap-2 justify-end mt-4">
-          <button class="btn btn-ghost btn-sm" id="analyzeBackBtn">Back</button>
-          <button class="btn btn-primary btn-sm" id="analyzeAddBtn">Add Source</button>
+          <button class="btn btn-ghost" id="analyzeBackBtn">Back</button>
+          <button class="btn btn-primary" id="analyzeAddBtn">Add Source</button>
         </div>
       </div>
+    </div>
     </div>
   </div>
   <form method="dialog" class="modal-backdrop"><button>close</button></form>
@@ -807,6 +889,37 @@
 </dialog>
 
 <!-- Confirm Modal -->
+<!-- Removing a source: keep its articles, take them too, or just stop checking -->
+<dialog class="modal" id="removeSourceModal">
+  <div class="modal-box max-w-md">
+    <h3 class="text-lg font-bold" id="removeSourceTitle">Remove source</h3>
+    <div class="flex flex-col gap-2 py-4">
+      <button class="btn btn-outline justify-start h-auto py-2 text-left normal-case" id="removeSourceKeepBtn">
+        <span>
+          <span class="block font-medium">Remove, keep its articles</span>
+          <span class="block text-xs font-normal opacity-70">The source goes. Everything it already brought in stays in this feed.</span>
+        </span>
+      </button>
+      <button class="btn btn-outline btn-error justify-start h-auto py-2 text-left normal-case" id="removeSourceAllBtn">
+        <span>
+          <span class="block font-medium">Remove with its articles</span>
+          <span class="block text-xs font-normal opacity-70" id="removeSourceAllNote">The source and the articles only it brought in leave this feed. Articles you voted on or saved to a list stay. This can't be undone.</span>
+        </span>
+      </button>
+      <button class="btn btn-ghost justify-start h-auto py-2 text-left normal-case" id="removeSourcePauseBtn">
+        <span>
+          <span class="block font-medium">Stop checking it instead</span>
+          <span class="block text-xs font-normal opacity-70">Keep the source and its articles, but don't fetch anything new. You can resume it later.</span>
+        </span>
+      </button>
+    </div>
+    <div class="modal-action mt-0">
+      <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
 <dialog class="modal" id="confirmModal">
   <div class="modal-box max-w-sm">
     <h3 class="text-lg font-bold" id="confirmTitle">Confirm</h3>

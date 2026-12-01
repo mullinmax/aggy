@@ -16,6 +16,8 @@ from route_models.graph import (
     GraphNodeResponse,
 )
 from route_models.source import SourceRouteModel
+from route_models.source_review import SourceReviewResponse
+from db.source_review import review_feed_sources
 from route_models.item import (
     DuplicateMemberResponse,
     ItemDuplicatesResponse,
@@ -165,6 +167,23 @@ def sources(
     return [
         SourceRouteModel.from_stats_row(feed.name_hash, row)
         for row in feed.sources_with_stats()
+    ]
+
+
+@feed_router.get(
+    "/source_review",
+    summary="Sources in a feed worth reconsidering: quiet, broken, or downvoted",
+    response_model=List[SourceReviewResponse],
+)
+def source_review(
+    feed_name_hash: str, user: User = Depends(authenticate)
+) -> List[SourceReviewResponse]:
+    feed = Feed.read(user_hash=user.name_hash, name_hash=feed_name_hash)
+    if feed is None:
+        raise HTTPException(status_code=404, detail="Feed not found")
+    return [
+        SourceReviewResponse.from_row(feed.name_hash, row)
+        for row in review_feed_sources(user.name_hash, feed.name_hash)
     ]
 
 
