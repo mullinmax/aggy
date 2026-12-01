@@ -60,7 +60,17 @@ def _why(row: dict) -> str:
         return f"You already follow it in {row.get('origin_feed_name') or 'another feed'}."
     ups = evidence.get("ups") or 0
     noun = "article" if ups == 1 else "articles"
-    return f"Linked from {ups} {noun} you upvoted."
+    origins = set(evidence.get("origins") or ["link"])
+    if origins == {"reddit_discussion"}:
+        were = "was" if ups == 1 else "were"
+        return f"{ups} {noun} you upvoted {were} also posted there."
+    if origins == {"youtube_related"}:
+        return f"YouTube shows it next to {ups} video{'' if ups == 1 else 's'} you upvoted."
+    if origins == {"video_link"}:
+        return f"Its videos appear in {ups} {noun} you upvoted."
+    if origins == {"link"}:
+        return f"Linked from {ups} {noun} you upvoted."
+    return f"Connected to {ups} {noun} you upvoted."
 
 
 def _source_type(row: dict) -> str:

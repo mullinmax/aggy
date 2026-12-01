@@ -54,6 +54,7 @@ from ranking.experiments.runner import experiment_job, requeue_interrupted
 from neighbors.graph import neighbor_graph_job
 from dedup.fingerprint_job import fingerprint_images_job
 from discovery.mentions import extract_mentions_job
+from discovery.related import related_signals_job
 from discovery.suggest import source_suggestions_job
 from db.task_run import abandon_running_runs
 
@@ -208,6 +209,20 @@ async def app_lifespan(app: FastAPI):
         id="extract_mentions_job",
         replace_existing=False,
         next_run_time=datetime.now(),
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # For upvoted articles only: ask reddit where else the link was posted
+    # and YouTube what it shows next to the video. A handful of requests per
+    # run, through the same rate limits as ingestion.
+    scheduler.add_job(
+        func=related_signals_job,
+        trigger="interval",
+        minutes=10,
+        id="related_signals_job",
+        replace_existing=False,
+        next_run_time=datetime.now() + timedelta(minutes=5),
         max_instances=1,
         coalesce=True,
     )

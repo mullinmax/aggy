@@ -104,8 +104,8 @@ FINAL_STATUSES = (STATUS_ADDED, STATUS_DISMISSED)
 
 KIND_FOLLOWED = "followed"
 
-# Mentions that can be followed today. A video is a pointer to a channel, but
-# finding which takes a request per video (the extra-request signals).
+# Mentions that can be followed. A video only points at a channel;
+# discovery.related looks up which, and stores the channel as its own mention.
 _RESOLVABLE_KINDS = (
     KIND_SUBREDDIT,
     KIND_REDDIT_USER,
@@ -368,7 +368,8 @@ SELECT m.kind, m.target, MIN(m.example_url) AS example_url,
        COUNT(*) FILTER (WHERE v.score > 0) AS ups,
        COUNT(*) FILTER (WHERE v.score < 0) AS downs,
        (ARRAY_AGG(i.title ORDER BY v.score_date DESC)
-          FILTER (WHERE v.score > 0 AND i.title IS NOT NULL))[1:3] AS titles
+          FILTER (WHERE v.score > 0 AND i.title IS NOT NULL))[1:3] AS titles,
+       ARRAY_AGG(DISTINCT m.origin) FILTER (WHERE v.score > 0) AS origins
 FROM feed_items c
 JOIN item_mentions m ON m.item_url_hash = c.item_url_hash
 JOIN items i ON i.url_hash = c.item_url_hash
@@ -518,6 +519,7 @@ def _check_mention(
         "ups": candidate["ups"],
         "downs": candidate["downs"],
         "titles": candidate["titles"] or [],
+        "origins": candidate.get("origins") or [],
         "found_in_feed": feed.name_hash,
     }
 
@@ -533,6 +535,20 @@ def _check_mention(
         save(feed.name_hash, STATUS_UNRESOLVABLE, detail="no feed, template or listing found")
         return
     label = option.suggested_source_name or target
+    # A handle and a channel id name the same channel, and a site's feed can
+    # live on another host: only once resolved is it clear what this is.
+    # (Sites are left out: many unrelated feeds share one host.)
+    resolved_keys = {
+        k
+        for k in _source_keys(
+            {"url": option.feed_url, "template_parameters": option.template_parameters}
+        )
+        if not k.startswith(f"{KIND_DOMAIN}:")
+    }
+    if any(resolved_keys & keys for keys in covered_by_feed.values()):
+        save(feed.name_hash, STATUS_UNRESOLVABLE, option=option, label=label,
+             detail="already followed")
+        return
     try:
         source = source_from_option(feed.user_hash, feed.name_hash, option, label)
         sample = fetch_sample(source)
