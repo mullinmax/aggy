@@ -647,3 +647,67 @@ def test_an_article_cannot_be_a_duplicate_of_itself(client, existing_feed, token
         token=token,
     )
     assert client.post(**args).status_code == 422
+
+
+# ---------- skip ----------
+
+
+def _skip(client, token, feed, a, b):
+    args = build_api_request_args(
+        path="/feed/duplicate_skip",
+        params={
+            "feed_name_hash": feed.name_hash,
+            "candidate_hash": a.url_hash,
+            "anchor_hash": b.url_hash,
+        },
+        token=token,
+    )
+    return client.post(**args)
+
+
+def test_a_skipped_pair_leaves_the_queue_without_a_label(
+    client, token, existing_user, existing_feed
+):
+    """Two long posts on one subject can be too close to call. Skipping takes
+    the pair out of the queue and teaches the model nothing."""
+    a = _add(existing_feed, "https://a.com/story", angle=0.0)
+    b = _add(existing_feed, "https://b.com/rewrite", angle=0.005)
+    neighbor_graph_job()
+    group_before = _group_of(existing_user, a.url_hash)
+    assert review.review_pairs(existing_user.name_hash, existing_feed.name_hash)
+
+    response = _skip(client, token, existing_feed, b, a)
+
+    assert response.status_code == 200, response.text
+    after = review.review_pairs(existing_user.name_hash, existing_feed.name_hash)
+    assert not any(
+        pair_key(p["candidate_hash"], p["anchor_hash"]) == pair_key(a.url_hash, b.url_hash)
+        for p in after
+    )
+    assert label_count(existing_user.name_hash) == (0, 0)
+    # the grouping is left exactly as detection made it
+    assert _group_of(existing_user, a.url_hash) == group_before
+
+
+def test_skipping_one_pair_leaves_the_others(existing_user, existing_feed, client, token):
+    a = _add(existing_feed, "https://a.com/story", angle=0.0)
+    b = _add(existing_feed, "https://b.com/rewrite", angle=0.005)
+    _add(existing_feed, "https://c.com/story", angle=2.0)
+    _add(existing_feed, "https://d.com/other", angle=2.45)
+    neighbor_graph_job()
+    before = review.review_pairs(existing_user.name_hash, existing_feed.name_hash)
+
+    _skip(client, token, existing_feed, a, b)
+
+    after = review.review_pairs(existing_user.name_hash, existing_feed.name_hash)
+    assert len(after) == len(before) - 1
+
+
+def test_skipping_an_article_outside_the_feed_is_404(client, token, existing_feed):
+    a = _add(existing_feed, "https://a.com/story", angle=0.0)
+    stranger = ItemLoose(
+        url="https://elsewhere.com/x", title="x", author="x", domain="elsewhere.com",
+        excerpt="x", content="<p>x</p>",
+    )
+    stranger.create()
+    assert _skip(client, token, existing_feed, a, stranger).status_code == 404
