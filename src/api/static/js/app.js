@@ -2617,7 +2617,8 @@ function onDuplicatePickerClosed() {
 // One pair at a time, rather than a page of them. Judging whether two articles
 // are the same story means actually reading both, and a list invites skimming
 // the headlines and clicking down the column. It also makes "what am I looking
-// at" unambiguous: there is one question on screen and two buttons under it.
+// at" unambiguous: there is one question on screen and the answers under it,
+// plus Skip for a pair you cannot honestly call either way.
 
 const duplicatesState = {
   // Pairs fetched and not yet answered. The queue is kept a few deep so
@@ -2741,7 +2742,7 @@ function duplicateModelPanel(model, answered) {
 function duplicatePairView(pair, onAnswer) {
   const stage = h('div', { class: 'flex flex-col gap-4' });
 
-  const buttons = h('div', { class: 'flex justify-center gap-3' });
+  const buttons = h('div', { class: 'flex flex-wrap justify-center items-center gap-3' });
   const differentBtn = h('button', {
     type: 'button', class: 'btn btn-error btn-outline gap-2 min-w-40',
     onclick: (e) => onAnswer(false, e.currentTarget),
@@ -2750,7 +2751,15 @@ function duplicatePairView(pair, onAnswer) {
     type: 'button', class: 'btn btn-success gap-2 min-w-40',
     onclick: (e) => onAnswer(true, e.currentTarget),
   }, h('span', { class: 'text-lg leading-none' }, '✓'), 'Same story');
-  render(buttons, differentBtn, sameBtn);
+  // For a pair too close to call, like two long posts on one subject. It
+  // leaves the queue without teaching the model anything, which beats a
+  // guess in either direction.
+  const skipBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost gap-2',
+    title: 'Not sure. Skip this pair without answering.',
+    onclick: (e) => onAnswer(null, e.currentTarget),
+  }, 'Skip');
+  render(buttons, differentBtn, skipBtn, sameBtn);
 
   render(stage,
     // Stacked on a phone, side by side from `md` up. The cards carry their own
@@ -2861,7 +2870,7 @@ async function showNextDuplicatePair() {
     render($('duplicatesBody'), emptyState(
       '🧐',
       duplicatesState.answered ? 'That is everything for now' : 'Nothing to judge right now',
-      'Every pair Aggy is unsure about has been answered. More will turn up as '
+      'Every pair Aggy is unsure about has been answered or skipped. More will turn up as '
       + 'articles arrive and the similarity pass links them.'));
     return;
   }
@@ -2875,6 +2884,19 @@ async function showNextDuplicatePair() {
     view.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     button.classList.add('loading');
     try {
+      if (isDuplicate === null) {
+        // Skip: out of the queue for good, no verdict, nothing regrouped.
+        await sdk.feedDuplicateSkip({
+          feed_name_hash: currentFeed.feed_name_hash,
+          candidate_hash: pair.candidate.item_hash,
+          anchor_hash: pair.anchor.item_hash,
+        });
+        if (token !== duplicatesState.token) return;
+        duplicatesState.judged.add(pairKeyOf(pair));
+        duplicatesState.queue.shift();
+        showNextDuplicatePair();
+        return;
+      }
       const result = await sdk.feedDuplicateVerdict({
         feed_name_hash: currentFeed.feed_name_hash,
         candidate_hash: pair.candidate.item_hash,
