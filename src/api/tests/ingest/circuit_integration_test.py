@@ -186,7 +186,9 @@ def test_the_stats_page_sees_what_the_job_recorded(
     monkeypatch.setattr(
         jobs,
         "ingest_source",
-        lambda source: (_ for _ in ()).throw(Exception("Feed request returned HTTP 404")),
+        lambda source: (_ for _ in ()).throw(
+            Exception("Feed request returned HTTP 404")
+        ),
     )
 
     for _ in range(2):

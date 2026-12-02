@@ -51,6 +51,11 @@ KNOWN_CONFIG_VALUES = [
     # rss-bridge. Optional; unset means its templates simply aren't offered.
     "RSSHUB_HOST",
     "RSSHUB_PORT",
+    # Redlib, which reads reddit with a session cookie and serves it as RSS.
+    # Reddit ended its own RSS feeds on 13 Nov 2026, so without this reddit
+    # sources can't be read. Optional; unset means reddit is fetched directly.
+    "REDLIB_HOST",
+    "REDLIB_PORT",
     # Metadata-only video-site extraction (src/ytdlp). Optional; unset means
     # "ytdlp" sources can't be created or ingested.
     "YTDLP_HOST",
@@ -200,6 +205,7 @@ DEFAULT_CONFIG = {
     "OLLAMA_ANALYSIS_NUM_CTX": 32768,
     "RSS_BRIDGE_PORT": 80,
     "RSSHUB_PORT": 1200,
+    "REDLIB_PORT": 8080,
     "YTDLP_PORT": 8000,
     "RENDER_PORT": 8000,
     "BUILD_VERSION": "0.0.0-beta",
