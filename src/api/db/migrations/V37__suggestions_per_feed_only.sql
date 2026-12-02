@@ -19,3 +19,11 @@ DELETE FROM source_suggestions
 WHERE status = 'suggested'
   AND evidence->>'found_in_feed' IS NOT NULL
   AND evidence->>'found_in_feed' <> feed_hash;
+
+-- A suggestion is now judged and ranked by its single best recent post: the
+-- feed model's predicted vote for it (-1..+1) as a match from 0 to 100.
+ALTER TABLE source_suggestions ADD COLUMN best_percent REAL;
+
+-- Suggestions judged the old way have no such number; drop them so they are
+-- judged again rather than sitting unranked at the bottom.
+DELETE FROM source_suggestions WHERE status = 'suggested';

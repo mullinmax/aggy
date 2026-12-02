@@ -4625,7 +4625,8 @@ async function loadSuggestions() {
   }
   if (!currentFeed || currentFeed.feed_name_hash !== feedHash) return 0;
   const { suggestions, votes, votes_needed: needed, checking } = data;
-  badge.textContent = suggestions.length;
+  const total = data.total || suggestions.length;
+  badge.textContent = total;
   badge.classList.toggle('hidden', !suggestions.length);
   $('suggestedRefreshBtn').disabled = checking || votes < needed;
   // with too few votes there is nothing to check; the message below says so
@@ -4651,7 +4652,12 @@ async function loadSuggestions() {
     layoutSourceHome(false);
     return 0;
   }
-  render(list, suggestions.map(suggestionCard));
+  const waiting = total - suggestions.length;
+  render(list, [
+    ...suggestions.map(suggestionCard),
+    waiting > 0 && h('div', { class: 'text-xs text-base-content/50 mt-2' },
+      `${waiting} more after these. Add or dismiss one to see the next.`),
+  ]);
   layoutSourceHome(true);
   return suggestions.length;
 }
@@ -4671,7 +4677,12 @@ function suggestionCard(s) {
           s.label,
           h('span', { class: 'badge badge-sm badge-ghost whitespace-nowrap' }, s.source_type)),
         h('div', { class: 'text-xs text-base-content/70 mt-1' },
-          `${s.sample_hits} of its last ${s.sample_size} posts would rank in the top half of this feed.`),
+          'Best recent post',
+          s.best_title && ': ',
+          s.best_title && (s.best_url
+            ? h('a', { class: 'link', href: s.best_url, target: '_blank', rel: 'noopener noreferrer' }, s.best_title)
+            : s.best_title),
+          ` is a ${s.best_percent}% match for this feed.`),
         h('div', { class: 'text-xs text-base-content/50 mt-0.5' }, s.why),
         titles.length ? h('ul', { class: 'text-xs text-base-content/50 mt-1 list-disc ml-4' },
           titles.map((t) => h('li', { class: 'truncate' }, t))) : null),

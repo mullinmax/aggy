@@ -83,6 +83,9 @@ def _to_response(row: dict) -> SourceSuggestionResponse:
         kind=row["kind"],
         label=row["label"],
         source_type=_source_type(row),
+        best_percent=round(row.get("best_percent") or 0),
+        best_title=evidence.get("best_title"),
+        best_url=evidence.get("best_url"),
         sample_hits=row["sample_hits"] or 0,
         sample_size=row["sample_size"] or 0,
         why=_why(row),
@@ -107,11 +110,10 @@ def list_suggestions(
             (user.name_hash, feed.name_hash),
         )
         last = cur.fetchone()["last"]
+    rows, total = shown_suggestions(user.name_hash, feed.name_hash)
     return SourceSuggestionsResponse(
-        suggestions=[
-            _to_response(row)
-            for row in shown_suggestions(user.name_hash, feed.name_hash)
-        ],
+        suggestions=[_to_response(row) for row in rows],
+        total=total,
         votes=votes_in(feed),
         votes_needed=MIN_VOTES,
         checking=is_running(user.name_hash),

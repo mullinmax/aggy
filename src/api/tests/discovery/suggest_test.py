@@ -156,13 +156,12 @@ def test_a_source_followed_in_another_feed_can_still_be_found_here(two_feeds, ex
     assert _statuses(tech)["subreddit:r/homelab"] == suggest.STATUS_SUGGESTED
 
 
-def test_one_upvoted_article_and_a_modest_share_are_enough(existing_user, monkeypatch):
+def test_one_upvoted_article_and_one_good_post_are_enough(existing_user, monkeypatch):
     monkeypatch.setattr(suggest, "MIN_VOTES", 6)
     feed = _feed(existing_user, "Tech")
     src = _source(feed, "techsite", "https://techsite.example.com/feed")
     _train(feed, src, 0, n=32)
     _item(feed, src, _vector(0), vote=1, content='<a href="https://once.example.org/a">x</a>')
-    _item(feed, src, _vector(0, -1), vote=-1)  # keeps the feed's middle between the two kinds
     extract_mentions_job()
     monkeypatch.setattr(
         suggest, "resolve",
@@ -171,20 +170,20 @@ def test_one_upvoted_article_and_a_modest_share_are_enough(existing_user, monkey
             suggested_source_name=t, feed_url="https://once.example.org/rss",
         ),
     )
-    # half of ten posts are the feed's kind of thing
+    # one post in ten is the feed's kind of thing
     monkeypatch.setattr(
-        suggest, "fetch_sample", lambda source: _sample(0, n=5) + _sample(0, -1, n=5)
+        suggest, "fetch_sample", lambda source: _sample(0, -1, n=9) + _sample(0, n=1)
     )
     suggest.suggest_for_user(existing_user.name_hash)
     with get_db_con() as cur:
         cur.execute(
-            "SELECT status, sample_hits, sample_size FROM source_suggestions "
+            "SELECT status, sample_hits, sample_size, best_percent FROM source_suggestions "
             "WHERE candidate_key = 'domain:once.example.org'"
         )
         row = cur.fetchone()
     assert row["status"] == suggest.STATUS_SUGGESTED
-    assert row["sample_size"] == 10 and 3 <= row["sample_hits"] <= 5
-    assert row["sample_hits"] / 10 >= suggest.MIN_SHARE
+    assert row["sample_size"] == 10 and row["sample_hits"] == 1
+    assert row["best_percent"] > suggest.MIN_BEST_PERCENT
 
 
 def test_a_feed_without_enough_votes_gets_nothing(existing_user):
@@ -206,7 +205,7 @@ def test_answers_are_final_and_dismissed_never_returns(two_feeds, existing_user,
     keys = [s["candidate_key"] for s in body["suggestions"]]
     assert sorted(keys) == ["domain:servers.example.org", "subreddit:r/homelab"]
     shown = next(s for s in body["suggestions"] if s["candidate_key"] == "subreddit:r/homelab")
-    assert shown["sample_size"] == 10 and shown["sample_hits"] >= 5
+    assert shown["sample_size"] == 10 and shown["best_percent"] >= 50
     assert "upvoted" in shown["why"]
     assert body["votes"] >= 6
 
@@ -261,3 +260,38 @@ def test_a_mention_that_resolves_to_a_followed_channel_is_not_suggested(two_feed
     )
     suggest.suggest_for_user(existing_user.name_hash, only_feed_hash=tech.name_hash)
     assert _statuses(tech)["subreddit:r/homelab"] == suggest.STATUS_UNRESOLVABLE
+
+
+def test_the_best_three_are_shown_ranked_by_their_best_post(existing_user, client, token):
+    feed = _feed(existing_user, "Tech")
+    for name, percent in (("low", 55.0), ("top", 99.0), ("mid", 80.0), ("high", 90.0)):
+        suggest._save(
+            feed.name_hash, existing_user.name_hash, f"domain:{name}.example.org", "domain",
+            name, suggest.STATUS_SUGGESTED, evidence={"ups": 1, "best_title": f"{name} post"},
+            hits=1, sample_size=10, best_percent=percent,
+        )
+    params = {"feed_name_hash": feed.name_hash}
+
+    def listed():
+        body = client.get(**build_api_request_args(path="/suggestion/list", token=token, params=params)).json()
+        return [s["label"] for s in body["suggestions"]], body["total"], body["suggestions"]
+
+    labels, total, shown = listed()
+    assert labels == ["top", "high", "mid"] and total == 4
+    assert shown[0]["best_percent"] == 99 and shown[0]["best_title"] == "top post"
+    # answering one brings up the next
+    client.post(**build_api_request_args(
+        path="/suggestion/dismiss", token=token,
+        params={**params, "candidate_key": "domain:top.example.org"},
+    ))
+    labels, total, _ = listed()
+    assert labels == ["high", "mid", "low"] and total == 3
+
+
+def test_a_post_unlike_the_feed_never_counts_as_the_best(two_feeds, existing_user):
+    tech, _ = two_feeds
+    judge = suggest.build_judge(tech)
+    verdict = judge.judge(_sample(1))  # cooking posts, judged by tech
+    assert verdict.best_percent <= suggest.MIN_BEST_PERCENT and verdict.hits == 0
+    verdict = judge.judge(_sample(1, n=9) + _sample(0, n=1))
+    assert verdict.best_index == 9 and verdict.best_percent > suggest.MIN_BEST_PERCENT

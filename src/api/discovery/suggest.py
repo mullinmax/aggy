@@ -3,15 +3,16 @@
 A pass for one account goes:
 
 1. **Judges.** Every feed with enough votes gets its live model, fitted the
-   way a retrain fits it (``ranking.engine._fit_live_model``), plus a reference:
-   the scores that same model gives the feed's own recent articles. A sample
-   is judged by how many of its posts score above the middle of that
-   reference, which says "would rank in the top half of this feed" and is
-   comparable across feeds whatever their models' scales.
+   way a retrain fits it (``ranking.engine._fit_live_model``). Every live
+   model predicts a vote between -1 and +1, so a sample post's prediction
+   reads the same in any feed; it is stored as a match from 0 to 100, where
+   50 is "could go either way" and 75 is the app's own line for "more likely
+   an upvote than not". A candidate is judged by its single best post: one
+   article the reader would want is reason enough to show the source.
 
    Sample posts arrive without what only a stored article has (its neighbours
    in the feed, an image vector, a source the model knows), so the judge's
-   model is fitted, and the reference scored, with those taken away too. It
+   model is fitted with those taken away too. It
    judges what the posts are about, which is the only thing a source the feed
    has never seen can be judged on.
 
@@ -27,8 +28,9 @@ articles and are judged only by its own model: nothing is suggested because
 another feed follows it, and nothing found here is passed to another feed.
 
 The bar is low by design. The person choosing knows best what belongs, so a
-candidate is shown when a fair share of its posts would do well in the feed,
-and the list is ordered so the strongest come first.
+candidate is shown when even one of its recent posts leans towards an upvote.
+Candidates are ranked by that best post and only the top few are shown at a
+time; answering one brings up the next.
 
 Results are written to ``source_suggestions``; the Add Source window only reads
 them. Everything here is best-effort: a candidate that fails is marked and
@@ -76,13 +78,17 @@ MIN_VOTES = 12
 # How many of a candidate's recent posts are judged, and the fewest that make
 # a judgement.
 SAMPLE_SIZE = 20
-MIN_SAMPLE = 5
+MIN_SAMPLE = 1
+# The fewest of the feed's own articles a reference can be made from.
+MIN_REFERENCE = 5
 # How many of the feed's own recent articles make its reference.
 REFERENCE_SIZE = 200
-# A candidate is suggested when at least this share of its sample would rank
-# in the top half of the feed. Deliberately generous: more suggestions, some
-# of them long shots, and the person picks.
-MIN_SHARE = 0.3
+# A candidate is suggested when its best post's match is above this. 50 is a
+# predicted vote of zero, so this asks only that one post leans towards an
+# upvote at all: long shots get through, and the person picks.
+MIN_BEST_PERCENT = 50.0
+# How many suggestions a feed shows at once, best first.
+SHOWN_AT_ONCE = 3
 # A mention needs at least this many upvoted articles behind it. One is
 # enough to be worth a look; the ones with more behind them are checked first.
 MIN_UPVOTED_MENTIONS = 1
@@ -150,13 +156,12 @@ def _closeness(rows: np.ndarray, voted: np.ndarray, skip_self: bool = False) -> 
 class FeedJudge:
     feed: Feed
     model: object
-    middle: float
     n_votes: int
     voted: np.ndarray
     familiar: float
 
-    def judge(self, sample: List[ItemFeatures]) -> Tuple[int, int]:
-        """(posts that would rank in the top half of this feed, posts judged).
+    def judge(self, sample: List[ItemFeatures]) -> "Verdict":
+        """How well each sample post matches this feed, and the best of them.
 
         A model asked about something unlike anything it was fitted on
         answers with little more than its average, which can land on either
@@ -166,8 +171,25 @@ class FeedJudge:
         """
         scores, _ = self.model.predict(sample)
         close = _closeness(_unit_rows(sample), self.voted) >= self.familiar
-        hits = (np.asarray(scores) > self.middle) & close
-        return int(np.sum(hits)), len(sample)
+        # a predicted vote of -1..+1 as a match of 0..100
+        percents = (np.clip(np.asarray(scores, dtype=float), -1.0, 1.0) + 1.0) * 50.0
+        percents[~close] = 0.0
+        best = int(np.argmax(percents))
+        return Verdict(
+            best_percent=float(percents[best]),
+            best_index=best,
+            hits=int(np.sum(percents > MIN_BEST_PERCENT)),
+            size=len(sample),
+        )
+
+
+@dataclass
+class Verdict:
+    best_percent: float
+    best_index: int
+    # posts that clear the bar, and posts judged
+    hits: int
+    size: int
 
 
 def build_judge(feed: Feed) -> Optional[FeedJudge]:
@@ -193,9 +215,8 @@ def build_judge(feed: Feed) -> Optional[FeedJudge]:
         rows = cur.fetchall()
     reference = [_strip(_row_to_features(row)) for row in rows]
     reference = [f for f in reference if f.embedding is not None]
-    if len(reference) < MIN_SAMPLE:
+    if len(reference) < MIN_REFERENCE:
         return None
-    scores, _ = model.predict(reference)
     voted = _unit_rows([f for f in labeled if f.embedding is not None])
     familiar = float(
         np.percentile(
@@ -206,7 +227,6 @@ def build_judge(feed: Feed) -> Optional[FeedJudge]:
     return FeedJudge(
         feed=feed,
         model=model,
-        middle=float(np.median(scores)),
         n_votes=len(labeled),
         voted=voted,
         familiar=familiar,
@@ -314,6 +334,7 @@ def _save(
     evidence: Optional[dict] = None,
     hits: Optional[int] = None,
     sample_size: Optional[int] = None,
+    best_percent: Optional[float] = None,
     detail: Optional[str] = None,
 ) -> None:
     """Upsert one candidate's result. A person's answer is never overwritten."""
@@ -321,13 +342,14 @@ def _save(
         cur.execute(
             "INSERT INTO source_suggestions (user_hash, feed_hash, candidate_key, "
             " kind, label, status, option, evidence, sample_size, sample_hits, "
-            " detail, checked_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
+            " best_percent, detail, checked_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
             "ON CONFLICT (user_hash, feed_hash, candidate_key) DO UPDATE SET "
             " label = EXCLUDED.label, status = EXCLUDED.status, "
             " option = EXCLUDED.option, "
             " evidence = EXCLUDED.evidence, sample_size = EXCLUDED.sample_size, "
             " sample_hits = EXCLUDED.sample_hits, "
+            " best_percent = EXCLUDED.best_percent, "
             " detail = EXCLUDED.detail, checked_at = NOW() "
             "WHERE source_suggestions.status NOT IN ('added', 'dismissed')",
             (
@@ -341,6 +363,7 @@ def _save(
                 json.dumps(evidence) if evidence is not None else None,
                 sample_size,
                 hits,
+                best_percent,
                 detail[:500] if detail else None,
             ),
         )
@@ -436,14 +459,23 @@ def _embed(item) -> Optional[np.ndarray]:
         return None
 
 
+class Sample(list):
+    """Sample posts as features, with the titles they were read under."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.titles: Dict[str, str] = {}
+
+
 def fetch_sample(source: Source) -> List[ItemFeatures]:
     """A candidate's recent posts as model features, nothing stored."""
     items = get_backend(source.kind).fetch_items(source)[:SAMPLE_SIZE]
-    sample = []
+    sample = Sample()
     for item in items:
         embedding = _embed(item)
         if embedding is None:
             continue
+        sample.titles[str(item.url)] = item.title or ""
         sample.append(
             ItemFeatures(
                 url_hash=str(item.url),
@@ -511,15 +543,20 @@ def _check_mention(
         return
     report.checked += 1
     if len(sample) < MIN_SAMPLE:
-        save(
-            STATUS_ERROR, option=option, label=label,
-            detail=f"only {len(sample)} recent posts could be read",
-        )
+        save(STATUS_ERROR, option=option, label=label, detail="no recent posts could be read")
         return
 
-    hits, n = judge.judge(sample)
-    status = STATUS_SUGGESTED if hits / n >= MIN_SHARE else STATUS_NOT_A_FIT
-    save(status, option=option, label=label, hits=hits, sample_size=n)
+    verdict = judge.judge(sample)
+    best = sample[verdict.best_index]
+    evidence["best_title"] = getattr(sample, "titles", {}).get(best.url_hash) or None
+    evidence["best_url"] = best.url_hash if str(best.url_hash).startswith("http") else None
+    status = (
+        STATUS_SUGGESTED if verdict.best_percent > MIN_BEST_PERCENT else STATUS_NOT_A_FIT
+    )
+    save(
+        status, option=option, label=label, hits=verdict.hits, sample_size=verdict.size,
+        best_percent=verdict.best_percent,
+    )
     if status == STATUS_SUGGESTED:
         report.suggested += 1
 
@@ -601,16 +638,18 @@ def source_suggestions_job() -> None:
 # ---------- reading and answering ----------
 
 
-def shown_suggestions(user_hash: str, feed_hash: str) -> List[dict]:
+def shown_suggestions(user_hash: str, feed_hash: str) -> Tuple[List[dict], int]:
+    """The few best suggestions to show now, and how many there are in all."""
     with get_db_con() as cur:
         cur.execute(
-            "SELECT s.* FROM source_suggestions s "
+            "SELECT s.*, COUNT(*) OVER () AS total FROM source_suggestions s "
             "WHERE s.user_hash = %s AND s.feed_hash = %s AND s.status = 'suggested' "
-            "ORDER BY s.sample_hits::float / NULLIF(s.sample_size, 0) DESC NULLS LAST, "
-            " s.checked_at DESC",
-            (user_hash, feed_hash),
+            "ORDER BY s.best_percent DESC NULLS LAST, s.checked_at DESC, s.candidate_key "
+            "LIMIT %s",
+            (user_hash, feed_hash, SHOWN_AT_ONCE),
         )
-        return [dict(r) for r in cur.fetchall()]
+        rows = [dict(r) for r in cur.fetchall()]
+    return rows, (rows[0]["total"] if rows else 0)
 
 
 def read_suggestion(user_hash: str, feed_hash: str, candidate_key: str) -> Optional[dict]:
