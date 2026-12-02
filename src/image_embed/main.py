@@ -46,9 +46,15 @@ _encode_lock = threading.Lock()
 # time: the backfill works through one model before starting the next, so
 # keeping them all loaded would only cost RAM. Unlisted names are refused, so
 # a request cannot make the service download arbitrary weights.
+#
+# The defaults match the API's EXPERIMENT_IMAGE_EMBEDDING_MODELS, so an
+# install whose compose file predates this setting works without changes.
+DEFAULT_EXTRA_MODELS = (
+    "google/siglip2-base-patch16-224,openai/clip-vit-large-patch14,facebook/dinov2-base"
+)
 EXTRA_MODELS = {
     name.strip()
-    for name in os.getenv("IMAGE_EMBED_EXTRA_MODELS", "").split(",")
+    for name in os.getenv("IMAGE_EMBED_EXTRA_MODELS", DEFAULT_EXTRA_MODELS).split(",")
     if name.strip()
 }
 EXTRA_CACHE = os.getenv("IMAGE_EMBED_EXTRA_CACHE") or None
@@ -110,6 +116,10 @@ class EmbedRequest(BaseModel):
     model: Optional[str] = None
 
 
+class PrepareRequest(BaseModel):
+    model: str
+
+
 class EmbedResponse(BaseModel):
     model: str
     embedding: list[float]
@@ -118,6 +128,25 @@ class EmbedResponse(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "model": MODEL_NAME, "extra_models": sorted(EXTRA_MODELS)}
+
+
+@app.post("/prepare")
+def prepare(request: PrepareRequest):
+    """Download (on first use) and load an extra model, and answer once it is
+    ready. The API calls this with a long timeout before a batch, so a
+    download of a gigabyte or more is never mistaken for a broken picture."""
+    if request.model == MODEL_NAME:
+        return {"model": MODEL_NAME, "ready": True}
+    if request.model not in EXTRA_MODELS:
+        raise HTTPException(
+            status_code=400, detail=f"model not offered: {request.model}"
+        )
+    try:
+        _load_extra(request.model)
+    except Exception as e:
+        logging.exception(f"Extra image model '{request.model}' could not be loaded")
+        raise HTTPException(status_code=503, detail=f"{request.model} failed: {e}")
+    return {"model": request.model, "ready": True}
 
 
 @app.post("/embed", response_model=EmbedResponse)

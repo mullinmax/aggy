@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import httpx
 import numpy as np
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -210,6 +211,10 @@ def _backfill_model(kind: str, model: str, limit: int) -> Tuple[int, Counter]:
         _ensure_pulled(model)
         embed, workers = _embed_text_row, 1
     else:
+        # Loaded (and on first use downloaded) before the batch: a model
+        # that cannot be made ready is a problem with the model, not with
+        # the pictures, so none of them is marked as failed for it.
+        _prepare_image_model(model)
         # the picture download dominates, so a few run at once; the service
         # itself encodes one at a time
         embed, workers = _embed_image_row, 4
@@ -230,8 +235,43 @@ def _backfill_model(kind: str, model: str, limit: int) -> Tuple[int, Counter]:
             if vector is not None:
                 done += 1
             else:
-                failures[error.split(":")[0]] += 1
+                failures[_reason(error)] += 1
     return done, failures
+
+
+def _reason(error: str) -> str:
+    """A failure, shortened so the same cause on different pictures counts
+    as one: no URLs, and only the start of the message."""
+    return re.sub(r"https?://\S+", "<url>", error)[:90]
+
+
+class ModelNotReady(Exception):
+    pass
+
+
+# A first download of a large model takes minutes on a home connection.
+_PREPARE_TIMEOUT_SECONDS = 30 * 60
+
+
+def _prepare_image_model(model: str) -> None:
+    host = config.get("IMAGE_EMBED_HOST", None)
+    port = config.get_int("IMAGE_EMBED_PORT")
+    try:
+        response = httpx.post(
+            f"http://{host}:{port}/prepare",
+            json={"model": model},
+            timeout=_PREPARE_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        raise ModelNotReady(f"image service unreachable ({type(e).__name__})")
+    if response.status_code == 404:
+        raise ModelNotReady("image service is older than this API; update it")
+    if response.status_code != 200:
+        try:
+            detail = response.json().get("detail")
+        except ValueError:
+            detail = response.text
+        raise ModelNotReady(f"could not load: {str(detail)[:200]}")
 
 
 def backfill_experiment_embeddings_job() -> None:
@@ -257,6 +297,11 @@ def backfill_experiment_embeddings_job() -> None:
             if run_id is None:
                 run_id = start_run(KIND_EXPERIMENT_EMBED)
             done, failures = _backfill_model(kind, model, limit)
+        except ModelNotReady as e:
+            logging.error(f"Candidate model {model} is not ready: {e}")
+            parts.append(f"{model}: not ready, {e}")
+            any_failed = True
+            continue
         except Exception as e:
             logging.error(f"Candidate embedding with {model} failed: {e}")
             done, failures = 0, Counter({type(e).__name__: 1})
@@ -264,7 +309,13 @@ def backfill_experiment_embeddings_job() -> None:
         any_failed |= bool(failures)
         parts.append(
             f"{model}: {done} embedded"
-            + (f", {sum(failures.values())} failed" if failures else "")
+            + (
+                f", {sum(failures.values())} failed ("
+                + ", ".join(f"{n}x {r}" for r, n in failures.most_common(2))
+                + ")"
+                if failures
+                else ""
+            )
         )
     if run_id is None:
         return

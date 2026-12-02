@@ -158,6 +158,7 @@ def test_the_backfill_embeds_voted_articles_and_keeps_live_vectors_alone(
     monkeypatch.setattr(embeddings, "embed_text", fake_text)
     monkeypatch.setattr(embeddings, "embed_image", fake_image)
     monkeypatch.setattr(embeddings, "_ensure_pulled", lambda model: None)
+    monkeypatch.setattr(embeddings, "_prepare_image_model", lambda model: None)
     monkeypatch.setattr(config, "get", _with_hosts(config.get))
 
     embeddings.backfill_experiment_embeddings_job()
@@ -193,3 +194,53 @@ def _with_hosts(get):
         return get(key, *args, **kwargs)
 
     return wrapped
+
+
+def test_a_picture_model_that_cannot_load_fails_no_pictures(
+    existing_user, existing_feed, candidates, monkeypatch
+):
+    """A model the service cannot load says nothing about the pictures, so
+    none of them is held back for it, and the task says why."""
+    item = _voted_item(existing_user, existing_feed, 0)
+    summaries = []
+
+    def not_ready(model):
+        raise embeddings.ModelNotReady("could not load: model not offered")
+
+    def no_picture_calls(url, model=None):
+        raise AssertionError("no picture should be sent to a model not ready")
+
+    monkeypatch.setattr(embeddings, "embed_text", lambda *a, **k: [0.5, 0.5])
+    monkeypatch.setattr(embeddings, "embed_image", no_picture_calls)
+    monkeypatch.setattr(embeddings, "_ensure_pulled", lambda model: None)
+    monkeypatch.setattr(embeddings, "_prepare_image_model", not_ready)
+    monkeypatch.setattr(
+        embeddings,
+        "finish_run",
+        lambda run_id, status, detail: summaries.append(detail),
+    )
+    monkeypatch.setattr(config, "get", _with_hosts(config.get))
+
+    embeddings.backfill_experiment_embeddings_job()
+
+    with get_db_con() as cur:
+        cur.execute(
+            "SELECT 1 FROM experiment_embeddings "
+            "WHERE item_url_hash = %s AND kind = 'image'",
+            (item.url_hash,),
+        )
+        assert cur.fetchone() is None
+    assert (
+        "org/new-picture: not ready, could not load: model not offered"
+        in (summaries[-1])
+    )
+
+
+def test_failures_are_counted_by_cause_not_by_picture():
+    one = embeddings._reason(
+        "ImageEmbedError: could not fetch image: https://a.example/1.jpg (403)"
+    )
+    two = embeddings._reason(
+        "ImageEmbedError: could not fetch image: https://b.example/2.jpg (403)"
+    )
+    assert one == two
