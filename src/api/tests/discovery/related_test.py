@@ -38,20 +38,24 @@ class _Response:
         return self._payload
 
 
-def _post(subreddit, score=50, **extra):
-    return {
-        "kind": "t3",
-        "data": {
-            "subreddit": subreddit,
-            "score": score,
-            "permalink": f"/r/{subreddit}/comments/abc/x/",
-            **extra,
-        },
-    }
+def _post(subreddit, score=50, nsfw=False, href=None, post_id="t3abc"):
+    href = href or f"/r/{subreddit}"
+    return (
+        f'<div class="post" id="{post_id}"><p class="post_header">'
+        f'<a class="post_subreddit" href="{href}">{subreddit}</a></p>'
+        f'<h2 class="post_title"><a href="{href}/comments/abc/x/">A post</a>'
+        + (' <small class="nsfw">NSFW</small>' if nsfw else "")
+        + f'</h2><div class="post_score" title="{score}">{score}</div></div>'
+    )
 
 
-def _listing(*posts):
-    return {"kind": "Listing", "data": {"children": list(posts)}}
+def _page(*posts):
+    # the post being asked about is shown first, highlighted and without an id
+    original = (
+        '<div class="post highlighted"><a class="post_subreddit" href="/r/Original">'
+        "r/Original</a></div>"
+    )
+    return f'<html><body>{original}<div id="posts">{"".join(posts)}</div></body></html>'
 
 
 def _item(user, url=None, content="", vote=1) -> ItemStrict:
@@ -100,31 +104,39 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(related, "_youtube_paused_until", 0.0)
     monkeypatch.setattr(related, "_youtube_last_request", 0.0)
     monkeypatch.setattr(related.time, "sleep", lambda s: None)
+    monkeypatch.setattr(related.redlib, "base_url", lambda: "http://redlib:8080")
 
 
 def test_subreddits_in_skips_noise():
-    payload = [
-        _listing(_post("Original")),
-        _listing(
-            _post("SelfHosted"),
-            _post("selfhosted"),          # once per subreddit
-            _post("ignored", score=1),    # nobody there cared
-            _post("nsfwplace", over_18=True),
-            _post("u_someone", subreddit_type="user"),
-        ),
+    page = _page(
+        _post("SelfHosted"),
+        _post("selfhosted"),              # once per subreddit
+        _post("Original"),                # where it came from
+        _post("hated", score=0),          # unwelcome there
+        _post("nsfwplace", nsfw=True),
+        _post("someone", href="/u/someone"),      # a profile post (search pages)
+        _post("u_someone", href="/r/u_someone"),  # a profile post (duplicates pages)
+        _post("HomeLab", score="1,234"),
+    )
+    found = related.subreddits_in(page, own_subreddit="r/original")
+    assert [(m[0], m[1]) for m in found] == [
+        (KIND_SUBREDDIT, "r/selfhosted"),
+        (KIND_SUBREDDIT, "r/homelab"),
     ]
-    found = related.subreddits_in(payload, own_subreddit="r/original")
-    assert [(m[0], m[1]) for m in found] == [(KIND_SUBREDDIT, "r/selfhosted")]
+    assert related.subreddits_in("<html>an error page</html>") == []
 
 
-def test_reddit_lookup_urls():
+def test_redlib_lookup_urls():
+    base = "http://redlib:8080"
     post = "https://www.reddit.com/r/Tech/comments/1AbC2/some_title/?utm_source=share"
-    assert related._reddit_lookup_url(post)[0] == "https://www.reddit.com/duplicates/1abc2.json"
-    url, params = related._reddit_lookup_url("https://site.example.com/a")
-    assert url == "https://www.reddit.com/api/info.json" and params["url"] == "https://site.example.com/a"
+    assert related._redlib_lookup(post, base) == ("http://redlib:8080/duplicates/1abc2", {})
+    url, params = related._redlib_lookup("https://www.site.example.com/a/b/?utm=1", base)
+    assert url == "http://redlib:8080/search" and params["q"] == "url:site.example.com/a/b"
+    _, params = related._redlib_lookup("https://youtu.be/aaaaaaaaaaa", base)
+    assert params["q"] == "url:aaaaaaaaaaa"
     # a subreddit page or an image is not an article anyone discusses
-    assert related._reddit_lookup_url("https://www.reddit.com/r/tech/") is None
-    assert related._reddit_lookup_url("https://i.redd.it/x.jpg") is None
+    assert related._redlib_lookup("https://www.reddit.com/r/tech/", base) is None
+    assert related._redlib_lookup("https://i.redd.it/x.jpg", base) is None
 
 
 def test_reddit_pass_only_asks_about_upvoted_articles(existing_user, monkeypatch):
@@ -135,12 +147,13 @@ def test_reddit_pass_only_asks_about_upvoted_articles(existing_user, monkeypatch
     asked = []
 
     def fake_get(url, **kwargs):
-        asked.append(kwargs["params"].get("url"))
-        return _Response(payload=_listing(_post("homelab"), _post("selfhosted")))
+        asked.append((url, kwargs["params"]["q"]))
+        return _Response(text=_page(_post("homelab"), _post("selfhosted", post_id="t3def")))
 
-    monkeypatch.setattr(related, "reddit_get", fake_get)
+    monkeypatch.setattr(related.requests, "get", fake_get)
     assert related.reddit_pass() == 1
-    assert asked == [str(liked.url)]
+    path = str(liked.url).split("://")[1]
+    assert asked == [("http://redlib:8080/search", f"url:{path}")]
     found = {k: v for k, v in _mentions(liked).items() if v != "link"}
     assert found == {
         (KIND_SUBREDDIT, "r/homelab"): "reddit_discussion",
@@ -152,44 +165,64 @@ def test_reddit_pass_only_asks_about_upvoted_articles(existing_user, monkeypatch
     assert related.reddit_pass() == 0
 
 
-@pytest.mark.parametrize("status", [429, 403])
-def test_reddit_refusal_stops_the_pass_and_keeps_articles_pending(existing_user, monkeypatch, status):
+def test_reddit_pass_waits_for_redlib(existing_user, monkeypatch):
+    item = _item(existing_user)
+    extract_mentions_job()
+    monkeypatch.setattr(related.redlib, "base_url", lambda: None)
+    calls = []
+    monkeypatch.setattr(related.requests, "get", lambda url, **kw: calls.append(url))
+    assert related.reddit_pass() == 0
+    assert calls == [] and not _done(item, "reddit_related_at")
+
+
+def test_a_rate_limit_stops_the_pass_and_keeps_articles_pending(existing_user, monkeypatch):
     items = [_item(existing_user) for _ in range(3)]
     extract_mentions_job()
     calls = []
     monkeypatch.setattr(
-        related, "reddit_get", lambda url, **kw: (calls.append(url), _Response(status=status))[1]
+        related.requests, "get", lambda url, **kw: (calls.append(url), _Response(status=429))[1]
     )
     related.reddit_pass()
     assert len(calls) == 1
     assert not any(_done(i, "reddit_related_at") for i in items)
 
 
-def test_reddit_open_circuit_costs_no_request(existing_user, monkeypatch):
+def test_redlib_failing_every_lookup_keeps_articles_pending(existing_user, monkeypatch):
+    items = [_item(existing_user) for _ in range(4)]
+    extract_mentions_job()
+    calls = []
+    monkeypatch.setattr(
+        related.requests, "get", lambda url, **kw: (calls.append(url), _Response(status=500))[1]
+    )
+    related.reddit_pass()
+    assert len(calls) == 2  # one could be the article; two in a row is Redlib
+    assert not any(_done(i, "reddit_related_at") for i in items)
+
+
+def test_one_unreadable_article_does_not_hold_up_the_rest(existing_user, monkeypatch):
+    items = [_item(existing_user) for _ in range(3)]
+    extract_mentions_job()
+    answers = iter([_Response(status=500), _Response(text=_page()), _Response(text=_page())])
+    monkeypatch.setattr(related.requests, "get", lambda url, **kw: next(answers))
+    assert related.reddit_pass() == 3
+    assert all(_done(i, "reddit_related_at") for i in items)
+
+
+def test_a_page_that_does_not_exist_is_an_empty_answer(existing_user, monkeypatch):
     item = _item(existing_user)
     extract_mentions_job()
-
-    def blocked(url, **kw):
-        raise related.RedditBlocked("blocked")
-
-    monkeypatch.setattr(related, "reddit_get", blocked)
+    monkeypatch.setattr(related.requests, "get", lambda url, **kw: _Response(status=404))
     related.reddit_pass()
-    assert not _done(item, "reddit_related_at")
+    assert _done(item, "reddit_related_at")
 
 
 def test_reddit_pass_respects_its_request_budget(existing_user, monkeypatch):
     for _ in range(4):
         _item(existing_user)
     extract_mentions_job()
-    monkeypatch.setattr(related, "reddit_get", lambda url, **kw: _Response(payload=_listing()))
+    monkeypatch.setattr(related.requests, "get", lambda url, **kw: _Response(text=_page()))
     assert related.reddit_pass(max_requests=2) == 2
     assert related.reddit_pass(max_requests=5) == 2
-
-
-def test_reddit_requests_go_through_the_shared_throttle():
-    from ingest import reddit_rate_limit
-
-    assert related.reddit_get is reddit_rate_limit.reddit_get
 
 
 def _watch_page(*channel_ids):

@@ -8,7 +8,7 @@ class SourceSuggestionResponse(BaseRouteModel):
     """One source aggy suggests adding to a feed."""
 
     candidate_key: str
-    # "subreddit", "youtube_channel", "domain", ..., or "followed"
+    # "subreddit", "youtube_channel", "domain", ...
     kind: str
     label: str
     # how it would be followed, e.g. "Reddit Subreddit" or "RSS feed"
@@ -20,10 +20,6 @@ class SourceSuggestionResponse(BaseRouteModel):
     why: str
     # a few titles of the upvoted articles that pointed at it
     titles: List[str] = []
-    # set when it's a source the person follows in another feed
-    followed_in_feed_name: Optional[str] = None
-    # set when another feed's upvotes found it and this feed's model fits it best
-    found_in_feed_name: Optional[str] = None
     checked_at: datetime
 
 

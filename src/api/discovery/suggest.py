@@ -16,17 +16,19 @@ A pass for one account goes:
    has never seen can be judged on.
 
 2. **Candidates.** What the feed's upvoted articles mention
-   (``discovery.mentions``), weighed by votes, and the sources the person
-   follows in their other feeds.
+   (``discovery.mentions`` and ``discovery.related``), weighed by votes.
 
 3. **Check.** A mention is resolved into a source the way the browser
    extension does (``bridge.recommend``), its recent posts fetched once and
-   embedded in memory, and judged. A source followed elsewhere is judged on the
-   articles aggy already stored from it, so it costs no request at all.
+   embedded in memory, and judged.
 
-4. **The cross-feed rule.** A mention is judged by every feed's model, and is
-   only suggested where it fits best: if another feed's model rates it clearly
-   higher, it is suggested there (when good enough) and not here.
+Feeds are kept apart on purpose. A feed's suggestions come only from its own
+articles and are judged only by its own model: nothing is suggested because
+another feed follows it, and nothing found here is passed to another feed.
+
+The bar is low by design. The person choosing knows best what belongs, so a
+candidate is shown when a fair share of its posts would do well in the feed,
+and the list is ordered so the strongest come first.
 
 Results are written to ``source_suggestions``; the Add Source window only reads
 them. Everything here is best-effort: a candidate that fails is marked and
@@ -78,31 +80,24 @@ MIN_SAMPLE = 5
 # How many of the feed's own recent articles make its reference.
 REFERENCE_SIZE = 200
 # A candidate is suggested when at least this share of its sample would rank
-# in the top half of the feed, i.e. it does at least as well as the feed's
-# average article.
-MIN_SHARE = 0.5
-# Another feed has to beat this one by this much for the cross-feed rule to
-# send a candidate there instead.
-CROSS_FEED_MARGIN = 0.1
-# A mention needs at least this many upvoted articles behind it.
-MIN_UPVOTED_MENTIONS = 2
-# Per pass, per feed: how many mentions are fetched and judged, and how many
-# sources from other feeds (cheap: no request) are judged.
-MENTION_CHECKS_PER_PASS = 5
-FOLLOWED_CHECKS_PER_PASS = 10
+# in the top half of the feed. Deliberately generous: more suggestions, some
+# of them long shots, and the person picks.
+MIN_SHARE = 0.3
+# A mention needs at least this many upvoted articles behind it. One is
+# enough to be worth a look; the ones with more behind them are checked first.
+MIN_UPVOTED_MENTIONS = 1
+# Per pass, per feed: how many mentions are fetched and judged.
+MENTION_CHECKS_PER_PASS = 15
 # Undecided candidates are judged again after this long.
 RECHECK_DAYS = 30
 
 STATUS_SUGGESTED = "suggested"
 STATUS_NOT_A_FIT = "not_a_fit"
-STATUS_BETTER_ELSEWHERE = "better_elsewhere"
 STATUS_UNRESOLVABLE = "unresolvable"
 STATUS_ERROR = "error"
 STATUS_ADDED = "added"
 STATUS_DISMISSED = "dismissed"
 FINAL_STATUSES = (STATUS_ADDED, STATUS_DISMISSED)
-
-KIND_FOLLOWED = "followed"
 
 # Mentions that can be followed. A video only points at a channel;
 # discovery.related looks up which, and stores the channel as its own mention.
@@ -264,18 +259,16 @@ def _source_keys(row: dict) -> set:
     return keys
 
 
-def _feed_sources(user_hash: str) -> Dict[str, List[dict]]:
+def _covered(feed: Feed) -> set:
+    """Every candidate key this feed already follows."""
     with get_db_con() as cur:
         cur.execute(
-            "SELECT feed_hash, name, name_hash, url, template_parameters, kind, "
-            "paused_at, source_feed_hash FROM sources WHERE user_hash = %s",
-            (user_hash,),
+            "SELECT url, template_parameters FROM sources "
+            "WHERE user_hash = %s AND feed_hash = %s",
+            (feed.user_hash, feed.name_hash),
         )
         rows = cur.fetchall()
-    by_feed: Dict[str, List[dict]] = {}
-    for row in rows:
-        by_feed.setdefault(row["feed_hash"], []).append(dict(row))
-    return by_feed
+    return set().union(*(_source_keys(dict(row)) for row in rows)) if rows else set()
 
 
 # ---------- stored state ----------
@@ -318,27 +311,23 @@ def _save(
     label: str,
     status: str,
     option: Optional[SourceOption] = None,
-    origin: Optional[Tuple[str, str]] = None,
     evidence: Optional[dict] = None,
     hits: Optional[int] = None,
     sample_size: Optional[int] = None,
-    better_feed_hash: Optional[str] = None,
     detail: Optional[str] = None,
 ) -> None:
     """Upsert one candidate's result. A person's answer is never overwritten."""
     with get_db_con() as cur:
         cur.execute(
             "INSERT INTO source_suggestions (user_hash, feed_hash, candidate_key, "
-            " kind, label, status, option, origin_feed_hash, origin_source_hash, "
-            " evidence, sample_size, sample_hits, better_feed_hash, detail, checked_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
+            " kind, label, status, option, evidence, sample_size, sample_hits, "
+            " detail, checked_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
             "ON CONFLICT (user_hash, feed_hash, candidate_key) DO UPDATE SET "
             " label = EXCLUDED.label, status = EXCLUDED.status, "
-            " option = EXCLUDED.option, origin_feed_hash = EXCLUDED.origin_feed_hash, "
-            " origin_source_hash = EXCLUDED.origin_source_hash, "
+            " option = EXCLUDED.option, "
             " evidence = EXCLUDED.evidence, sample_size = EXCLUDED.sample_size, "
             " sample_hits = EXCLUDED.sample_hits, "
-            " better_feed_hash = EXCLUDED.better_feed_hash, "
             " detail = EXCLUDED.detail, checked_at = NOW() "
             "WHERE source_suggestions.status NOT IN ('added', 'dismissed')",
             (
@@ -349,12 +338,9 @@ def _save(
                 label[:200],
                 status,
                 json.dumps(option.model_dump()) if option is not None else None,
-                origin[0] if origin else None,
-                origin[1] if origin else None,
                 json.dumps(evidence) if evidence is not None else None,
                 sample_size,
                 hits,
-                better_feed_hash,
                 detail[:500] if detail else None,
             ),
         )
@@ -471,32 +457,6 @@ def fetch_sample(source: Source) -> List[ItemFeatures]:
     return sample
 
 
-def stored_sample(origin_feed_hash: str, source_hash: str, user_hash: str) -> List[ItemFeatures]:
-    """A followed source's latest stored articles as features."""
-    with get_db_con() as cur:
-        cur.execute(
-            "SELECT i.url_hash, i.embeddings, i.author, i.date_published, "
-            " i.image_url, i.media FROM source_items si "
-            "JOIN items i ON i.url_hash = si.item_url_hash "
-            "WHERE si.user_hash = %s AND si.feed_hash = %s AND si.source_hash = %s "
-            " AND i.embeddings IS NOT NULL "
-            "ORDER BY si.added_at DESC LIMIT %s",
-            (user_hash, origin_feed_hash, source_hash, SAMPLE_SIZE),
-        )
-        rows = cur.fetchall()
-    return [
-        ItemFeatures(
-            url_hash=row["url_hash"],
-            embedding=parse_embedding(row["embeddings"]),
-            author=row["author"],
-            date_published=row["date_published"],
-            has_image=bool(row["image_url"]),
-            has_media=bool(row["media"]),
-        )
-        for row in rows
-    ]
-
-
 # ---------- a pass ----------
 
 
@@ -508,11 +468,7 @@ class PassReport:
 
 
 def _check_mention(
-    judges: Dict[str, FeedJudge],
-    feed: Feed,
-    candidate: dict,
-    covered_by_feed: Dict[str, set],
-    report: PassReport,
+    judge: FeedJudge, feed: Feed, candidate: dict, covered: set, report: PassReport
 ) -> None:
     key, kind, target = candidate["key"], candidate["kind"], candidate["target"]
     evidence = {
@@ -520,19 +476,18 @@ def _check_mention(
         "downs": candidate["downs"],
         "titles": candidate["titles"] or [],
         "origins": candidate.get("origins") or [],
-        "found_in_feed": feed.name_hash,
     }
 
-    def save(feed_hash, status, label=target, **kw):
-        _save(feed_hash, feed.user_hash, key, kind, label, status, evidence=evidence, **kw)
+    def save(status, label=target, **kw):
+        _save(feed.name_hash, feed.user_hash, key, kind, label, status, evidence=evidence, **kw)
 
     try:
         option = resolve(kind, target, candidate["example_url"])
     except Exception as e:
-        save(feed.name_hash, STATUS_ERROR, detail=f"resolving: {e}")
+        save(STATUS_ERROR, detail=f"resolving: {e}")
         return
     if option is None:
-        save(feed.name_hash, STATUS_UNRESOLVABLE, detail="no feed, template or listing found")
+        save(STATUS_UNRESOLVABLE, detail="no feed, template or listing found")
         return
     label = option.suggested_source_name or target
     # A handle and a channel id name the same channel, and a site's feed can
@@ -545,145 +500,59 @@ def _check_mention(
         )
         if not k.startswith(f"{KIND_DOMAIN}:")
     }
-    if any(resolved_keys & keys for keys in covered_by_feed.values()):
-        save(feed.name_hash, STATUS_UNRESOLVABLE, option=option, label=label,
-             detail="already followed")
+    if resolved_keys & covered:
+        save(STATUS_UNRESOLVABLE, option=option, label=label, detail="already followed")
         return
     try:
         source = source_from_option(feed.user_hash, feed.name_hash, option, label)
         sample = fetch_sample(source)
     except (OptionError, Exception) as e:
-        save(feed.name_hash, STATUS_ERROR, option=option, label=label, detail=f"sampling: {e}")
+        save(STATUS_ERROR, option=option, label=label, detail=f"sampling: {e}")
         return
     report.checked += 1
     if len(sample) < MIN_SAMPLE:
         save(
-            feed.name_hash, STATUS_ERROR, option=option, label=label,
+            STATUS_ERROR, option=option, label=label,
             detail=f"only {len(sample)} recent posts could be read",
         )
         return
 
-    shares = {}
-    for feed_hash, judge in judges.items():
-        # a feed that already follows it doesn't compete for it
-        if key in covered_by_feed.get(feed_hash, set()) and feed_hash != feed.name_hash:
-            continue
-        hits, n = judge.judge(sample)
-        shares[feed_hash] = (hits / n, hits, n)
-
-    here_share, here_hits, n = shares[feed.name_hash]
-    best_hash = max(shares, key=lambda h: shares[h][0])
-    best_share, best_hits, _ = shares[best_hash]
-
-    if best_hash != feed.name_hash and best_share >= here_share + CROSS_FEED_MARGIN:
-        save(
-            feed.name_hash, STATUS_BETTER_ELSEWHERE, option=option, label=label,
-            hits=here_hits, sample_size=n, better_feed_hash=best_hash,
-        )
-        if best_share >= MIN_SHARE and key not in covered_by_feed.get(best_hash, set()):
-            existing = _existing(feed.user_hash, best_hash).get(key)
-            if existing is None or existing["status"] not in FINAL_STATUSES:
-                save(best_hash, STATUS_SUGGESTED, option=option, label=label,
-                     hits=best_hits, sample_size=n)
-                report.suggested += 1
-        return
-
-    status = STATUS_SUGGESTED if here_share >= MIN_SHARE else STATUS_NOT_A_FIT
-    save(feed.name_hash, status, option=option, label=label, hits=here_hits, sample_size=n)
-    if status == STATUS_SUGGESTED:
-        report.suggested += 1
-
-
-def _check_followed(
-    judge: FeedJudge, feed: Feed, origin: dict, report: PassReport
-) -> None:
-    key = f"source:{origin['feed_hash']}:{origin['name_hash']}"
-    sample = stored_sample(origin["feed_hash"], origin["name_hash"], feed.user_hash)
-    evidence = {"followed_in_feed": origin["feed_hash"]}
-    if len(sample) < MIN_SAMPLE:
-        return  # nothing to judge yet; no row, so it's looked at again next pass
-    report.checked += 1
     hits, n = judge.judge(sample)
     status = STATUS_SUGGESTED if hits / n >= MIN_SHARE else STATUS_NOT_A_FIT
-    _save(
-        feed.name_hash, feed.user_hash, key, KIND_FOLLOWED, origin["name"], status,
-        origin=(origin["feed_hash"], origin["name_hash"]), evidence=evidence,
-        hits=hits, sample_size=n,
-    )
+    save(status, option=option, label=label, hits=hits, sample_size=n)
     if status == STATUS_SUGGESTED:
         report.suggested += 1
 
 
 def suggest_for_user(user_hash: str, only_feed_hash: Optional[str] = None) -> PassReport:
-    """One pass over an account's feeds (or just one of them)."""
+    """One pass over an account's feeds (or just one of them), each on its own."""
     report = PassReport()
-    feeds = Feed.read_all(user_hash=user_hash)
-    judges: Dict[str, FeedJudge] = {}
-    for feed in feeds:
+    for feed in Feed.read_all(user_hash=user_hash):
+        if only_feed_hash and feed.name_hash != only_feed_hash:
+            continue
         try:
             judge = build_judge(feed)
         except Exception as e:
             logging.exception(f"Building the suggestion judge for {feed.name} failed: {e}")
-            judge = None
-        if judge is not None:
-            judges[feed.name_hash] = judge
-
-    sources_by_feed = _feed_sources(user_hash)
-    covered_by_feed = {
-        feed_hash: set().union(*(_source_keys(s) for s in rows)) if rows else set()
-        for feed_hash, rows in sources_by_feed.items()
-    }
-    all_covered = set().union(*covered_by_feed.values()) if covered_by_feed else set()
-    urls_by_feed = {
-        feed_hash: {s["url"] for s in rows} for feed_hash, rows in sources_by_feed.items()
-    }
-
-    for feed in feeds:
-        if only_feed_hash and feed.name_hash != only_feed_hash:
             continue
-        judge = judges.get(feed.name_hash)
         if judge is None:
             continue
         existing = _existing(user_hash, feed.name_hash)
-        covered = covered_by_feed.get(feed.name_hash, set())
+        covered = _covered(feed)
 
         def due(key):
             row = existing.get(key)
             return row is None or (row["status"] not in FINAL_STATUSES and not row["fresh"])
 
-        # sources followed in other feeds: cheap, judged on what's stored
-        followed = 0
-        for origin_hash, rows in sources_by_feed.items():
-            if origin_hash == feed.name_hash:
-                continue
-            for origin in rows:
-                if followed >= FOLLOWED_CHECKS_PER_PASS:
-                    break
-                if origin["source_feed_hash"] or origin["paused_at"] or origin["kind"] == "manual":
-                    continue
-                key = f"source:{origin_hash}:{origin['name_hash']}"
-                if origin["url"] in urls_by_feed.get(feed.name_hash, set()) or not due(key):
-                    continue
-                if _source_keys(origin) & covered:
-                    continue
-                followed += 1
-                try:
-                    _check_followed(judge, feed, {**origin, "feed_hash": origin_hash}, report)
-                except Exception as e:
-                    logging.warning(f"Judging followed source {origin['name']} failed: {e}")
-
-        # mentions in upvoted articles: each costs a fetch, so few per pass
+        # each check costs a fetch, so the best-supported candidates go first
         factors = _kind_factors(user_hash, feed.name_hash)
-        # A place already followed in any feed is left to the followed-source
-        # check above, so the same source is never suggested twice over.
         candidates = [
-            c for c in mention_candidates(feed)
-            if c["key"] not in all_covered and due(c["key"])
+            c for c in mention_candidates(feed) if c["key"] not in covered and due(c["key"])
         ]
         candidates.sort(key=lambda c: c["weight"] * factors.get(c["kind"], 0.5), reverse=True)
         for candidate in candidates[:MENTION_CHECKS_PER_PASS]:
             try:
-                _check_mention(judges, feed, candidate, covered_by_feed, report)
+                _check_mention(judge, feed, candidate, covered, report)
             except Exception as e:
                 logging.exception(f"Checking suggestion {candidate['key']} failed: {e}")
     return report
@@ -735,11 +604,7 @@ def source_suggestions_job() -> None:
 def shown_suggestions(user_hash: str, feed_hash: str) -> List[dict]:
     with get_db_con() as cur:
         cur.execute(
-            "SELECT s.*, f.name AS origin_feed_name, ff.name AS found_in_feed_name "
-            "FROM source_suggestions s "
-            "LEFT JOIN feeds f ON f.user_hash = s.user_hash AND f.name_hash = s.origin_feed_hash "
-            "LEFT JOIN feeds ff ON ff.user_hash = s.user_hash "
-            " AND ff.name_hash = s.evidence->>'found_in_feed' "
+            "SELECT s.* FROM source_suggestions s "
             "WHERE s.user_hash = %s AND s.feed_hash = %s AND s.status = 'suggested' "
             "ORDER BY s.sample_hits::float / NULLIF(s.sample_size, 0) DESC NULLS LAST, "
             " s.checked_at DESC",

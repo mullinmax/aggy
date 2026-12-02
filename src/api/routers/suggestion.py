@@ -9,11 +9,9 @@ import threading
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from db.feed import Feed
-from db.source import Source
 from db.user import User
 from discovery.options import OptionError, source_from_option
 from discovery.suggest import (
-    KIND_FOLLOWED,
     MIN_VOTES,
     STATUS_ADDED,
     STATUS_DISMISSED,
@@ -56,8 +54,6 @@ def _require_feed(user: User, feed_hash: str) -> Feed:
 
 def _why(row: dict) -> str:
     evidence = row.get("evidence") or {}
-    if row["kind"] == KIND_FOLLOWED:
-        return f"You already follow it in {row.get('origin_feed_name') or 'another feed'}."
     ups = evidence.get("ups") or 0
     noun = "article" if ups == 1 else "articles"
     origins = set(evidence.get("origins") or ["link"])
@@ -75,16 +71,13 @@ def _why(row: dict) -> str:
 
 def _source_type(row: dict) -> str:
     option = row.get("option") or {}
-    if row["kind"] == KIND_FOLLOWED:
-        return "Followed elsewhere"
     if option.get("strategy") == "rss":
         return "RSS feed"
     return option.get("template_name") or _KIND_TYPES.get(row["kind"], row["kind"])
 
 
-def _to_response(feed: Feed, row: dict) -> SourceSuggestionResponse:
+def _to_response(row: dict) -> SourceSuggestionResponse:
     evidence = row.get("evidence") or {}
-    found_in = evidence.get("found_in_feed")
     return SourceSuggestionResponse(
         candidate_key=row["candidate_key"],
         kind=row["kind"],
@@ -94,14 +87,6 @@ def _to_response(feed: Feed, row: dict) -> SourceSuggestionResponse:
         sample_size=row["sample_size"] or 0,
         why=_why(row),
         titles=evidence.get("titles") or [],
-        followed_in_feed_name=(
-            row.get("origin_feed_name") if row["kind"] == KIND_FOLLOWED else None
-        ),
-        found_in_feed_name=(
-            row.get("found_in_feed_name")
-            if found_in and found_in != feed.name_hash
-            else None
-        ),
         checked_at=row["checked_at"],
     )
 
@@ -124,7 +109,7 @@ def list_suggestions(
         last = cur.fetchone()["last"]
     return SourceSuggestionsResponse(
         suggestions=[
-            _to_response(feed, row)
+            _to_response(row)
             for row in shown_suggestions(user.name_hash, feed.name_hash)
         ],
         votes=votes_in(feed),
@@ -191,33 +176,12 @@ def add_suggestion(
     if not name:
         raise HTTPException(status_code=422, detail="Source name cannot be empty")
 
-    if row["kind"] == KIND_FOLLOWED:
-        try:
-            origin = Source.read(
-                user_hash=user.name_hash,
-                feed_hash=row["origin_feed_hash"],
-                source_hash=row["origin_source_hash"],
-            )
-        except ValueError:
-            raise HTTPException(status_code=404, detail="That source no longer exists")
-        source = Source(
-            user_hash=user.name_hash,
-            feed_hash=feed.name_hash,
-            name=name,
-            url=origin.url,
-            template_name_hash=origin.template_name_hash,
-            template_parameters=origin.template_parameters,
-            ingest_interval_minutes=origin.ingest_interval_minutes,
-            kind=origin.kind,
-            config=origin.config,
+    try:
+        source = source_from_option(
+            user.name_hash, feed.name_hash, SourceOption(**row["option"]), name
         )
-    else:
-        try:
-            source = source_from_option(
-                user.name_hash, feed.name_hash, SourceOption(**row["option"]), name
-            )
-        except OptionError as e:
-            raise HTTPException(status_code=e.status, detail=str(e))
+    except OptionError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
 
     if source.exists():
         raise HTTPException(

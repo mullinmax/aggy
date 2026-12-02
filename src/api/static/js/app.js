@@ -4657,9 +4657,6 @@ async function loadSuggestions() {
 }
 
 function suggestionCard(s) {
-  const origin = s.followed_in_feed_name
-    ? `Suggested from ${s.followed_in_feed_name}`
-    : s.found_in_feed_name ? `Found through ${s.found_in_feed_name}` : null;
   const titles = (s.titles || []).filter(Boolean);
   const nameInput = h('input', {
     type: 'text', class: 'input input-bordered input-sm w-full hidden mt-2', value: s.label,
@@ -4672,8 +4669,7 @@ function suggestionCard(s) {
       h('div', { class: 'min-w-0' },
         h('div', { class: 'font-medium text-sm flex items-center gap-2 flex-wrap' },
           s.label,
-          !s.followed_in_feed_name && h('span', { class: 'badge badge-sm badge-ghost whitespace-nowrap' }, s.source_type),
-          origin && h('span', { class: 'badge badge-sm badge-info badge-outline whitespace-nowrap' }, origin)),
+          h('span', { class: 'badge badge-sm badge-ghost whitespace-nowrap' }, s.source_type)),
         h('div', { class: 'text-xs text-base-content/70 mt-1' },
           `${s.sample_hits} of its last ${s.sample_size} posts would rank in the top half of this feed.`),
         h('div', { class: 'text-xs text-base-content/50 mt-0.5' }, s.why),
