@@ -61,6 +61,20 @@ services:
     environment:
       - NODE_ENV=production
 
+  # Reads reddit with a throwaway account's session cookie and serves it as
+  # RSS, since reddit ended its own RSS feeds on 13 Nov 2026. Without
+  # REDDIT_SESSION_COOKIE in .env it runs logged out, which reddit refuses.
+  # See "Reddit" in the README.
+  aggy-redlib:
+    image: ghcr.io/nachtalb/redlib:latest
+    restart: unless-stopped
+    environment:
+      - REDLIB_ENABLE_RSS=on
+      # Must match REDLIB_HOST/REDLIB_PORT below, so aggy can map the links
+      # Redlib writes back to reddit.
+      - REDLIB_FULL_URL=http://aggy-redlib:8080
+      - REDLIB_REDDIT_COOKIE=${REDDIT_SESSION_COOKIE:-}
+
   aggy-ollama:
     image: ollama/ollama:latest
     restart: unless-stopped
@@ -91,6 +105,8 @@ services:
       - RSS_BRIDGE_PORT=80
       - RSSHUB_HOST=aggy-rsshub
       - RSSHUB_PORT=1200
+      - REDLIB_HOST=aggy-redlib
+      - REDLIB_PORT=8080
       - YTDLP_HOST=aggy-ytdlp
       - YTDLP_PORT=8000
       - RENDER_HOST=aggy-render
@@ -132,6 +148,8 @@ services:
       aggy-render:
         condition: service_started
       aggy-rsshub:
+        condition: service_started
+      aggy-redlib:
         condition: service_started
 
   cloudflared:

@@ -41,7 +41,7 @@ from db.source_attempt import (
     record_attempt,
 )
 from ingest import host_circuit
-from ingest.errors import IngestError
+from ingest.errors import FeedRetired, IngestError
 from ingest.backends import UNSCHEDULED_KINDS, get_backend
 from ingest.host_circuit import HostUnavailable, source_host
 from ingest.source import ingest_source
@@ -198,7 +198,11 @@ def _ingest_with_circuit(source: Source) -> None:
     try:
         ingest_source(source=source)
     except Exception as e:
-        host_circuit.record_failure(str(source.url))
+        # A retired feed is the site answering clearly, not failing, so it
+        # must not trip the breaker and bury its own explanation under
+        # "failing every request".
+        if not isinstance(e, FeedRetired):
+            host_circuit.record_failure(str(source.url))
         record_attempt(
             user_hash=source.user_hash,
             feed_hash=source.feed_hash,

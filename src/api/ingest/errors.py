@@ -16,3 +16,13 @@ keeps its traceback, because anything else is a bug.
 class IngestError(Exception):
     """An ingest failure with a reason worth showing the person who added
     the source."""
+
+
+class FeedRetired(IngestError):
+    """The site has deliberately stopped serving this kind of feed.
+
+    Different from an outage in one way that matters: the site is answering,
+    it just won't serve the feed again. So it says nothing about whether the
+    site is up and must not count toward the per-site breaker, whose generic
+    "failing every request" message would otherwise hide this one.
+    """

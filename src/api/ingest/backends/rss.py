@@ -11,7 +11,8 @@ from bs4 import BeautifulSoup
 from config import config
 from db.item import ItemLoose
 from db.source import Source
-from ingest.errors import IngestError
+from ingest.errors import FeedRetired, IngestError
+from ingest import redlib
 from ingest.item.rss import ingest_rss_item
 from ingest.reddit_rate_limit import is_reddit_url, reddit_get
 
@@ -25,6 +26,17 @@ def feed_headers() -> dict:
             "(self-hosted feed aggregator; +https://github.com/mullinmax/aggy)"
         )
     }
+
+
+# Reddit switched off every public RSS feed (subreddit, user, search, front
+# page) on 13 November 2026. The feed URLs still resolve but answer HTTP 404
+# with an empty Atom document from rss.reddit.com, which reads like a typo in
+# the subreddit name. Say what actually happened instead.
+REDDIT_RSS_ENDED = (
+    "Reddit ended public RSS feeds on 13 Nov 2026, so this feed no longer "
+    "exists. To keep following it, run the Redlib bridge with a Reddit "
+    'session cookie (see "Reddit" in the README).'
+)
 
 
 # How much of a failed response to quote back. Enough for a bridge's one-line
@@ -72,10 +84,24 @@ def fetch_items(source: Source) -> List[ItemLoose]:
     #
     # reddit.com requests share a global adaptive throttle so all ingest jobs
     # stay under one budget and back off together on 429s.
-    fetch = reddit_get if is_reddit_url(source.url) else requests.get
+    #
+    # Since reddit ended its RSS feeds, reddit sources are read through Redlib
+    # when one is configured. Redlib paces itself against the account it reads
+    # as, so its requests skip the reddit throttle.
+    url = str(source.url)
+    via_redlib = None
+    if is_reddit_url(url):
+        via_redlib = redlib.base_url()
+    if via_redlib:
+        url = redlib.feed_url(url, via_redlib)
+        fetch = requests.get
+    else:
+        fetch = reddit_get if is_reddit_url(url) else requests.get
     try:
-        response = fetch(str(source.url), timeout=60, headers=feed_headers())
+        response = fetch(url, timeout=60, headers=feed_headers())
     except requests.RequestException as e:
+        if via_redlib:
+            raise IngestError(f"Could not reach Redlib: {e}") from e
         raise IngestError(f"Could not fetch feed: {e}") from e
 
     if response.status_code == 429:
@@ -83,11 +109,21 @@ def fetch_items(source: Source) -> List[ItemLoose]:
         detail = f", retry after {retry_after}s" if retry_after else ""
         raise IngestError(f"Rate limited by feed server (HTTP 429{detail})")
 
+    if response.status_code == 404 and is_reddit_url(url):
+        raise FeedRetired(REDDIT_RSS_ENDED)
+
     if response.status_code != 200:
         # Bridges put the real reason in the body — "this route is empty",
         # "route not found", a stack trace — and the status code alone
         # ("HTTP 503") tells a user nothing they can act on.
         detail = _response_message(response)
+        if via_redlib:
+            raise IngestError(
+                f"Redlib couldn't read this from Reddit (HTTP {response.status_code}"
+                + (f": {detail}" if detail else "")
+                + "). Check that REDDIT_SESSION_COOKIE is set and current; "
+                'see "Reddit" in the README.'
+            )
         raise IngestError(
             f"Feed request returned HTTP {response.status_code}"
             + (f": {detail}" if detail else "")
@@ -120,4 +156,29 @@ def fetch_items(source: Source) -> List[ItemLoose]:
 
     logging.info(f"Source '{source.name}': feed has {len(entries)} entries")
 
+    if via_redlib:
+        return [
+            _from_redlib(entry, via_redlib) for entry in entries if entry.get("link")
+        ]
     return [ingest_rss_item(entry) for entry in entries if entry.get("link")]
+
+
+def _from_redlib(entry, base: str) -> ItemLoose:
+    """An item from a Redlib feed, pointed back at reddit.
+
+    Links become the reddit post they mirror, so items match what was stored
+    before reddit ended RSS. The post's image comes from the feed's enclosure,
+    which saves asking reddit's post JSON for it (refused while logged out).
+    """
+    entry["link"] = redlib.link_to_reddit(entry.get("link"), base)
+    for content in entry.get("content") or []:
+        content["value"] = redlib.to_reddit(content.get("value"), base)
+    item = ingest_rss_item(entry)
+
+    if item.media is None:
+        for enclosure in entry.get("enclosures") or []:
+            href = redlib.link_to_reddit(enclosure.get("href"), base)
+            if href and str(enclosure.get("type", "image")).startswith("image"):
+                item.media = [{"type": "image", "url": href}]
+                break
+    return item

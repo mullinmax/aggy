@@ -55,6 +55,16 @@ Aggy uses **content embeddings** to understand the types of content you enjoy. A
 - **meta feeds** Combine one or more aggy feeds into a single feed
 - **export feed as rss** allow an aggy feed to be read by your favorite rss reader
 
+## Reddit
+
+Reddit ended its public RSS feeds on 13 November 2026 and refuses logged-out requests for its JSON, so subreddit and user sources can no longer be read anonymously. Aggy reads them through [Redlib](https://github.com/nachtalb/redlib) instead, which reads Reddit as a signed-in account and serves the result as RSS. Your existing Reddit sources keep their reddit.com URLs and switch over on their own.
+
+1. Make a throwaway Reddit account. Don't use your main one: Reddit may ban accounts it sees reading this way.
+2. Sign in to it in a browser, open the developer tools, and copy the value of the `reddit_session` cookie for reddit.com. It lasts about six months.
+3. Add it to your `.env` as `REDDIT_SESSION_COOKIE=...` and run `docker compose up -d`.
+
+Until that's done, Reddit sources say Redlib couldn't read them and point back here. If you don't want Reddit at all, remove the `aggy-redlib` service and the `REDLIB_HOST` line from `docker-compose.yml`.
+
 ## Contributing
 
 We’re still working on a contribution guide, but if you have ideas, we’d love your help!
