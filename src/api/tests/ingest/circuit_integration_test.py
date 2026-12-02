@@ -6,6 +6,7 @@ from config import config
 from db.base import get_db_con
 from db.source_attempt import source_stats
 from ingest import host_circuit, jobs
+from ingest.errors import FeedRetired
 from ingest.host_circuit import HostUnavailable
 
 
@@ -115,6 +116,26 @@ def test_a_skip_does_not_deepen_the_backoff(
             jobs._ingest_with_circuit(existing_source)
 
     assert host_circuit.open_hosts()["example.com"] <= first
+
+
+def test_a_retired_feed_does_not_trip_the_breaker(
+    monkeypatch, existing_source, tight_breaker
+):
+    """A site that answers 'this feed is gone' is up. Tripping the breaker would
+    replace that explanation with 'failing every request'."""
+
+    def retired(source):
+        raise FeedRetired("Reddit ended public RSS feeds")
+
+    monkeypatch.setattr(jobs, "ingest_source", retired)
+
+    for _ in range(5):
+        with pytest.raises(FeedRetired):
+            jobs._ingest_with_circuit(existing_source)
+
+    assert "example.com" not in host_circuit.open_hosts()
+    outcomes = [row["outcome"] for row in _attempts(existing_source.user_hash)]
+    assert outcomes == ["error"] * 5
 
 
 def test_a_success_reopens_the_site(monkeypatch, existing_source, tight_breaker):

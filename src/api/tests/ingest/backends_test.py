@@ -7,6 +7,7 @@ from ingest.backends import UNSCHEDULED_KINDS, get_backend
 from ingest.backends import html as html_backend
 from ingest.backends import rss as rss_backend
 from ingest.backends import ytdlp as ytdlp_backend
+from ingest.errors import FeedRetired, IngestError
 
 
 def test_get_backend_rejects_unknown_kind():
@@ -363,6 +364,49 @@ def test_a_failed_feed_quotes_what_the_server_said(monkeypatch):
                 url="http://bridge.local/some/route",
             )
         )
+
+
+def test_a_reddit_feed_404_says_reddit_ended_rss(monkeypatch):
+    """Since 13 Nov 2026 every reddit RSS URL answers 404 with an empty Atom
+    document; the person should hear that reddit ended RSS, not 'Not Found'."""
+    monkeypatch.setattr(
+        rss_backend,
+        "reddit_get",
+        lambda *a, **kw: _ErrorResponse(
+            404,
+            '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">'
+            "<updated>2026-12-01T21:52:44Z</updated><id>https://rss.reddit.com/</id>"
+            "<title>Not Found</title></feed>",
+            "application/atom+xml",
+        ),
+    )
+
+    with pytest.raises(FeedRetired, match="Reddit ended public RSS"):
+        rss_backend.fetch_items(
+            Source(
+                user_hash="user",
+                feed_hash="feed",
+                name="r/DnD",
+                url="https://www.reddit.com/r/DnD/top.rss?t=day",
+            )
+        )
+
+
+def test_a_404_from_another_site_is_an_ordinary_failure(monkeypatch):
+    monkeypatch.setattr(
+        rss_backend.requests, "get", lambda *a, **kw: _ErrorResponse(404, "gone")
+    )
+
+    with pytest.raises(IngestError) as failure:
+        rss_backend.fetch_items(
+            Source(
+                user_hash="user",
+                feed_hash="feed",
+                name="Example",
+                url="http://example.com/feed.xml",
+            )
+        )
+    assert not isinstance(failure.value, FeedRetired)
 
 
 def test_a_failed_feed_with_an_empty_body_still_reports_its_status(monkeypatch):

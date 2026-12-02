@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 from config import config
 from db.item import ItemLoose
 from db.source import Source
-from ingest.errors import IngestError
+from ingest.errors import FeedRetired, IngestError
 from ingest.item.rss import ingest_rss_item
 from ingest.reddit_rate_limit import is_reddit_url, reddit_get
 
@@ -25,6 +25,16 @@ def feed_headers() -> dict:
             "(self-hosted feed aggregator; +https://github.com/mullinmax/aggy)"
         )
     }
+
+
+# Reddit switched off every public RSS feed (subreddit, user, search, front
+# page) on 13 November 2026. The feed URLs still resolve but answer HTTP 404
+# with an empty Atom document from rss.reddit.com, which reads like a typo in
+# the subreddit name. Say what actually happened instead.
+REDDIT_RSS_ENDED = (
+    "Reddit ended public RSS feeds on 13 Nov 2026, so this feed no longer "
+    "exists. Nothing is wrong with aggy or your network."
+)
 
 
 # How much of a failed response to quote back. Enough for a bridge's one-line
@@ -82,6 +92,9 @@ def fetch_items(source: Source) -> List[ItemLoose]:
         retry_after = response.headers.get("Retry-After")
         detail = f", retry after {retry_after}s" if retry_after else ""
         raise IngestError(f"Rate limited by feed server (HTTP 429{detail})")
+
+    if response.status_code == 404 and is_reddit_url(source.url):
+        raise FeedRetired(REDDIT_RSS_ENDED)
 
     if response.status_code != 200:
         # Bridges put the real reason in the body — "this route is empty",
