@@ -408,7 +408,9 @@ class ArticleUnreachable(IngestError):
     """Starting fresh found nothing to rebuild the article from."""
 
 
-_UNREACHABLE = "Couldn't reach the article to start fresh, so it was left as it was."
+_UNREACHABLE = (
+    "Couldn't reach the article to start fresh, so it was left as it was."
+)
 
 
 def _collect_fresh(
@@ -437,7 +439,9 @@ def _collect_fresh(
         # alone would bring a deleted post's picture straight back, so when
         # reddit doesn't answer, that counts as nothing answering.
         answered = (
-            reddit_item is not None if is_reddit_post(str(item.url)) else any(scraped)
+            reddit_item is not None
+            if is_reddit_post(str(item.url))
+            else any(scraped)
         )
         if answered:
             fresh = ItemLoose.merge_instances(items=[s for s in scraped if s])
