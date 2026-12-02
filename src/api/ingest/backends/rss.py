@@ -32,10 +32,14 @@ def feed_headers() -> dict:
 # page) on 13 November 2026. The feed URLs still resolve but answer HTTP 404
 # with an empty Atom document from rss.reddit.com, which reads like a typo in
 # the subreddit name. Say what actually happened instead.
+# Only ever shown when no Redlib is configured (with one, reddit isn't asked
+# for the feed at all), so it names the missing setting rather than leaving a
+# person who did run the bridge to wonder why it wasn't used.
 REDDIT_RSS_ENDED = (
-    "Reddit ended public RSS feeds on 13 Nov 2026, so this feed no longer "
-    "exists. To keep following it, run the Redlib bridge with a Reddit "
-    'session cookie (see "Reddit" in the README).'
+    "Reddit ended public RSS feeds on 13 Nov 2026, so reddit.com no longer "
+    "serves this feed. aggy reads Reddit through the Redlib bridge instead, "
+    "but REDLIB_HOST isn't set on the aggy-api container, so it didn't use "
+    'one. See "Reddit" in the README.'
 )
 
 
