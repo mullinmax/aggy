@@ -261,7 +261,12 @@ def save_model_stats(feed: Feed, stats: List[ModelStats]) -> None:
             )
 
 
-def save_live_choice(feed: Feed, model_name: Optional[str], n_labels: int) -> None:
+def save_live_choice(
+    feed: Feed,
+    model_name: Optional[str],
+    n_labels: int,
+    measured: Optional[ModelStats] = None,
+) -> None:
     """Record which model now ranks the feed, without a bake-off.
 
     The per-model error figures from the last bake-off stay as they were (they
@@ -270,6 +275,10 @@ def save_live_choice(feed: Feed, model_name: Optional[str], n_labels: int) -> No
     was last rebuilt and on how many votes. With no model to choose, the rows
     that exist are stamped anyway so the feed stops reading as needing a
     retrain for votes it has already been shown.
+
+    `measured` carries error figures for the live model when the retrain had
+    to work them out (see `_live_model_has_figures`); they fill the chosen
+    row. Without them the row keeps whatever figures it already had.
     """
     with get_db_con() as cur:
         cur.execute(
@@ -286,12 +295,60 @@ def save_live_choice(feed: Feed, model_name: Optional[str], n_labels: int) -> No
             return
         cur.execute(
             "INSERT INTO ranking_model_stats (user_hash, feed_hash, model_name, "
-            "n_labels, chosen, computed_at) VALUES (%s, %s, %s, %s, TRUE, NOW()) "
+            "n_labels, mae, rmse, sign_accuracy, chosen, computed_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE, NOW()) "
             "ON CONFLICT (user_hash, feed_hash, model_name) DO UPDATE SET "
             "n_labels = EXCLUDED.n_labels, chosen = TRUE, "
+            "mae = COALESCE(EXCLUDED.mae, ranking_model_stats.mae), "
+            "rmse = COALESCE(EXCLUDED.rmse, ranking_model_stats.rmse), "
+            "sign_accuracy = COALESCE(EXCLUDED.sign_accuracy, "
+            "ranking_model_stats.sign_accuracy), "
             "computed_at = EXCLUDED.computed_at",
-            (feed.user_hash, feed.name_hash, model_name, n_labels),
+            (
+                feed.user_hash,
+                feed.name_hash,
+                model_name,
+                n_labels,
+                measured.mae if measured else None,
+                measured.rmse if measured else None,
+                measured.sign_accuracy if measured else None,
+            ),
         )
+
+
+def _live_model_has_figures(feed: Feed, model_name: str) -> bool:
+    """Whether the stats table already holds error figures for this model.
+
+    A plain retrain only fits the live model, so a model that has never been
+    through a bake-off (the feed just climbed a rung of the ladder, or a
+    deploy added the model) would otherwise sit in the table as "in use" with
+    blank figures until someone pressed "Retrain now".
+    """
+    with get_db_con() as cur:
+        cur.execute(
+            "SELECT 1 FROM ranking_model_stats "
+            "WHERE user_hash = %s AND feed_hash = %s AND model_name = %s "
+            "AND mae IS NOT NULL",
+            (feed.user_hash, feed.name_hash, model_name),
+        )
+        return cur.fetchone() is not None
+
+
+def _measure_live_model(
+    labeled: List[ItemFeatures], winner: VoteModel
+) -> Optional[ModelStats]:
+    """Cross-validate the live model alone, the same way a bake-off does.
+
+    A fresh instance is used so the folds never refit the model that is about
+    to score the feed. One model costs a fraction of a full bake-off; the
+    ladder's models are the quick ones.
+    """
+    try:
+        measured = evaluate_models(labeled, models=[type(winner)()])
+    except Exception as e:
+        logging.exception(f"Measuring '{winner.name}' failed: {e}")
+        return None
+    return measured[0] if measured and measured[0].mae is not None else None
 
 
 def load_model_stats(feed: Feed) -> List[dict]:
@@ -483,10 +540,26 @@ def rank_feed(feed: Feed, bakeoff: bool = False) -> List[ModelStats]:
             s.chosen = s.model_name == winner_name
         save_model_stats(feed, stats)
     else:
-        save_live_choice(feed, winner_name, len(labeled))
+        measured = None
+        if winner is not None and not _live_model_has_figures(feed, winner_name):
+            report(
+                progress.PHASE_TRAINING,
+                train_step + 0.5,
+                model_name=winner_name,
+                note="measuring its error on your votes",
+            )
+            measured = _measure_live_model(labeled, winner)
+        save_live_choice(feed, winner_name, len(labeled), measured)
         if winner_name is not None:
             stats = [
-                ModelStats(model_name=winner_name, n_labels=len(labeled), chosen=True)
+                ModelStats(
+                    model_name=winner_name,
+                    n_labels=len(labeled),
+                    mae=measured.mae if measured else None,
+                    rmse=measured.rmse if measured else None,
+                    sign_accuracy=measured.sign_accuracy if measured else None,
+                    chosen=True,
+                )
             ]
 
     if winner is None:
