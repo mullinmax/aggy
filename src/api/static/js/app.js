@@ -88,7 +88,6 @@ function bindControls() {
   $('duplicatesRefreshBtn').onclick = () => {
     if (currentFeed) startDuplicateReview();
   };
-  $('rerankBtn').onclick = handleRerank;
   $('filterSort').onchange = (e) => { feedFilters.sort = e.target.value; onFiltersChanged(); };
   postTypeCheckboxes().forEach((box) => {
     box.onchange = () => {
@@ -702,8 +701,15 @@ function renderTrainingPanel(status) {
   if (!host) return;
   const run = status.training;
   const running = !!run && run.status === 'running';
-  $('rerankBtn').disabled = running;
-  $('rerankBtn').textContent = running ? 'Training…' : 'Retrain now';
+  // the button sits beside "Last trained", the line it changes, rather than
+  // at the foot of the modal with the experiments panel in between
+  const rerankBtn = h('button', {
+    type: 'button',
+    id: 'rerankBtn',
+    class: 'btn btn-primary btn-sm shrink-0',
+    onclick: handleRerank,
+  }, running ? 'Training…' : 'Retrain now');
+  rerankBtn.disabled = running;
 
   const lastTrained = status.last_trained_at
     ? h('span', { title: new Date(status.last_trained_at).toLocaleString() },
@@ -750,9 +756,12 @@ function renderTrainingPanel(status) {
 
   render(host,
     h('div', { class: 'rounded-lg border border-base-300 p-3 text-xs flex flex-col gap-1' },
-      h('div', { class: 'flex flex-wrap items-center gap-x-2 gap-y-1 font-medium' },
-        lastTrained, trainedOn),
-      pendingLine,
+      h('div', { class: 'flex flex-wrap items-center justify-between gap-2' },
+        h('div', { class: 'flex flex-col gap-1 min-w-0 flex-1 basis-60' },
+          h('div', { class: 'flex flex-wrap items-center gap-x-2 gap-y-1 font-medium' },
+            lastTrained, trainedOn),
+          pendingLine),
+        rerankBtn),
       progress));
 }
 
@@ -790,6 +799,7 @@ function renderStats(stats) {
             h('tbody', {}, stats.models.map(row))),
           h('p', { class: 'text-xs text-base-content/50 mt-2' },
             'Error figures are from the last time "Retrain now" compared the models. '
+            + 'The model in use is also measured whenever a retrain switches to it. '
             + 'A blank row has not been compared yet.'))
       : h('p', { class: 'text-sm text-base-content/50' },
           'No model stats yet — vote on a few articles, then hit "Retrain now".'));
@@ -820,16 +830,22 @@ async function openStatsModal() {
 
 async function handleRerank() {
   const btn = $('rerankBtn');
-  btn.disabled = true;
-  btn.textContent = 'Training…';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Training…';
+  }
   try {
     // the run happens on the server; this returns as soon as it has started
     renderStats(await sdk.feedRerank({ feed_name_hash: currentFeed.feed_name_hash }));
     watchTraining(currentFeed.feed_name_hash);
   } catch (err) {
     toast(err.message, 'alert-error');
-    btn.disabled = false;
-    btn.textContent = 'Retrain now';
+    // the panel may have been redrawn while the request was out
+    const current = $('rerankBtn');
+    if (current) {
+      current.disabled = false;
+      current.textContent = 'Retrain now';
+    }
   }
 }
 

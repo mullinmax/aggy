@@ -83,16 +83,25 @@ def test_every_rung_is_a_model_the_app_has():
 def test_a_retrain_fits_the_rules_model_and_compares_nothing(
     existing_user, existing_feed, monkeypatch, votes
 ):
-    def fail(*args, **kwargs):
-        raise AssertionError("a plain retrain cross-validated the models")
+    real_evaluate = engine.evaluate_models
+    evaluated = []
 
-    monkeypatch.setattr(engine, "evaluate_models", fail)
+    def only_the_live_model(labeled, models=None, **kwargs):
+        if models is None or len(models) != 1:
+            raise AssertionError("a plain retrain cross-validated the models")
+        evaluated.append(models[0].name)
+        return real_evaluate(labeled, models=models, **kwargs)
+
+    monkeypatch.setattr(engine, "evaluate_models", only_the_live_model)
     _voted(existing_user, existing_feed, votes)
 
     stats = rank_feed(existing_feed)
 
     expected = live_model_name(votes)
+    # the one model it does measure is the one in use, so its row has figures
+    assert evaluated == [expected]
     assert [s.model_name for s in stats if s.chosen] == [expected]
+    assert all(s.mae is not None for s in stats if s.chosen)
     assert chosen_model_name(existing_feed) == expected
     assert _predicted_by(existing_feed) == {expected}
     summary = training_summary(existing_feed)
@@ -119,6 +128,8 @@ def test_a_retrain_keeps_the_last_comparisons_figures(existing_user, existing_fe
     rank_feed(existing_feed, bakeoff=True)
     before = {row["model_name"]: row["mae"] for row in load_model_stats(existing_feed)}
     assert chosen_model_name(existing_feed) == "source_prior_knn"
+    # 8 votes is too few for the blend to have been compared
+    assert before["svr_prior_blend"] is None
 
     # enough new votes to move the feed up a rung
     more = _voted(existing_user, existing_feed, 6)
@@ -127,8 +138,36 @@ def test_a_retrain_keeps_the_last_comparisons_figures(existing_user, existing_fe
     after = {row["model_name"]: row for row in load_model_stats(existing_feed)}
     assert chosen_model_name(existing_feed) == "svr_prior_blend"
     assert [name for name, row in after.items() if row["chosen"]] == ["svr_prior_blend"]
-    assert {name: row["mae"] for name, row in after.items()} == before
+    # the model now in use is measured, so it never shows blank figures...
+    blend = after["svr_prior_blend"]
+    assert blend["mae"] is not None
+    assert blend["rmse"] is not None
+    assert blend["sign_accuracy"] is not None
+    # ...and every other row keeps the comparison's figures
+    assert {
+        name: row["mae"] for name, row in after.items() if name != "svr_prior_blend"
+    } == {name: mae for name, mae in before.items() if name != "svr_prior_blend"}
     assert training_summary(existing_feed)["trained_labels"] == len(items) + len(more)
+
+
+def test_a_retrain_measures_the_live_model_only_when_it_has_no_figures(
+    existing_user, existing_feed, monkeypatch
+):
+    _voted(existing_user, existing_feed, 14)
+    rank_feed(existing_feed)
+    first = {row["model_name"]: row for row in load_model_stats(existing_feed)}
+    assert first["svr_prior_blend"]["mae"] is not None
+
+    def fail(*args, **kwargs):
+        raise AssertionError("measured a model that already had figures")
+
+    monkeypatch.setattr(engine, "evaluate_models", fail)
+    _voted(existing_user, existing_feed, 2)
+    rank_feed(existing_feed)
+
+    after = {row["model_name"]: row for row in load_model_stats(existing_feed)}
+    assert after["svr_prior_blend"]["mae"] == first["svr_prior_blend"]["mae"]
+    assert after["svr_prior_blend"]["n_labels"] == 16
 
 
 def test_a_model_that_cannot_be_fitted_hands_over_to_the_next_rung(
